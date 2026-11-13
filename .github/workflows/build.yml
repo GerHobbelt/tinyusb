@@ -521,6 +521,8 @@ jobs:
         uses: actions/checkout@v6
         with:
           persist-credentials: false
+          # the merge commit's parents: the SystemView capture records its base and head (checkout_identity)
+          fetch-depth: 2
 
       - name: Download Artifacts
         uses: actions/download-artifact@v5
@@ -561,7 +563,12 @@ jobs:
           # that failed); -b/-bt accumulate, so keeping SEL_ARGS here would re-run the
           # entire original selection instead of just what failed
           if [ -n "$RERUN_ARGS" ]; then SEL_ARGS=''; fi
-          python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS
+          # SystemView capture of the selected roster sysview boards, before each one's final park, flashing the
+          # traced image hil-build's sysview leg uploaded. Not on re-run attempts: a re-run recaptures every board,
+          # wasting shared-rig time for no report benefit.
+          SV_ARGS=''
+          if [ "${{ github.run_attempt }}" = 1 ]; then SV_ARGS='--sysview-out sysview-out'; fi
+          python3 test/hil/hil_test.py --retry 1 ${{ matrix.test_args }} $SEL_ARGS ${{ env.HIL_JSON }} $RERUN_ARGS $SV_ARGS
 
       - &hil_report_prepare
         name: Prepare HIL report
@@ -598,6 +605,19 @@ jobs:
             ${{ steps.prepare.outputs.dir }}/hil_report.attempts/
             ${{ steps.prepare.outputs.dir }}/hil_report.unprepared
             ${{ steps.prepare.outputs.dir }}/audio/
+          if-no-files-found: ignore
+          overwrite: true
+
+      - name: Upload SystemView captures
+        # records and raw captures, base-branch pushes included: sysview-report decodes them off the rig
+        if: ${{ !cancelled() && github.run_attempt == '1' }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: sysview-${{ matrix.display }}
+          path: |
+            sysview-out/sysview-*.json
+            sysview-out/*-capture.SVDat
           if-no-files-found: ignore
           overwrite: true
 
