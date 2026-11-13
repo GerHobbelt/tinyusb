@@ -25,15 +25,17 @@ VID, PID = 0xCAFE, 0x401C
 # bRequest
 INITIATE_ABORT_BULK_OUT, CHECK_ABORT_BULK_OUT_STATUS = 1, 2
 INITIATE_ABORT_BULK_IN, CHECK_ABORT_BULK_IN_STATUS = 3, 4
-INITIATE_CLEAR, CHECK_CLEAR_STATUS = 5, 6
+INITIATE_CLEAR, CHECK_CLEAR_STATUS, GET_CAPABILITIES = 5, 6, 7
 INDICATOR_PULSE, READ_STATUS_BYTE = 64, 128
 # USBTMC_status
-SUCCESS, PENDING, FAILED, NOT_IN_PROGRESS, INT_IN_BUSY = 0x01, 0x02, 0x80, 0x81, 0x20
+SUCCESS, PENDING, FAILED, NOT_IN_PROGRESS, SPLIT_NOT_IN_PROGRESS = 0x01, 0x02, 0x80, 0x81, 0x82
+SPLIT_IN_PROGRESS, INT_IN_BUSY = 0x83, 0x20
 # MsgID
 DEV_DEP_MSG_OUT, REQUEST_DEV_DEP_MSG_IN, TRIGGER = 1, 2, 128
 
 TMO = 3000  # ms per transfer
 APP_DELAY_MS = 50  # the example answers a query after 2x this; the abort cases race it
+PROBE_TAG = 77  # next_write's bTag, never issued by Dut.next_tag: a Bulk-OUT bTag report of it is a parsed probe
 
 
 class SkipCase(Exception):
@@ -53,15 +55,26 @@ class Dut:
             except (usb.core.USBError, ValueError):
                 return None
 
+        def configuration(dev):
+            # The device node, and its strings, are there before the kernel's SET_CONFIGURATION: until then pyusb
+            # raises 'Configuration not set'. Not cached on failure, so the next poll asks again.
+            try:
+                return dev.get_active_configuration()
+            except usb.core.USBError:
+                usb.util.dispose_resources(dev)
+                return None
+
         while True:
             self.dev = next((d for d in usb.core.find(find_all=True, idVendor=VID, idProduct=PID)
                              if serial(d) == self.uid), None)
-            if self.dev is not None:
+            cfg = None if self.dev is None else configuration(self.dev)
+            if cfg is not None:
                 break
             if time.monotonic() > deadline:
-                raise RuntimeError(f'USBTMC device {VID:04x}:{PID:04x} serial {self.uid} not found')
+                state = 'not found' if self.dev is None else 'found, but its configuration is not set'
+                raise RuntimeError(f'USBTMC device {VID:04x}:{PID:04x} serial {self.uid} {state}')
             time.sleep(0.5)
-        itf = self.dev.get_active_configuration()[(0, 0)]
+        itf = cfg[(0, 0)]
         self.itf = itf.bInterfaceNumber
         if self.dev.is_kernel_driver_active(self.itf):
             self.dev.detach_kernel_driver(self.itf)  # the kernel usbtmc driver
@@ -81,6 +94,8 @@ class Dut:
     def next_tag(self):
         t = self.tag
         self.tag = 1 if self.tag == 255 else self.tag + 1
+        if self.tag == PROBE_TAG:
+            self.tag += 1
         return t
 
     def write(self, data, timeout=1000):
@@ -132,8 +147,18 @@ class Dut:
         expect(data.startswith(b'TinyUSB'), f'*IDN? answered {data!r}')
 
     def recover(self):
-        """INITIATE_CLEAR sequence, which also resets the example's query state; a port reset if that fails."""
+        """INITIATE_CLEAR sequence, which also resets the example's query state; a port reset if that fails.
+        A Status Byte a failed case left queued on Interrupt-IN is read first."""
         try:
+            for _ in range(4):
+                if self.ep_int is None:
+                    break
+                try:
+                    self.dev.read(self.ep_int, 8, 50)
+                except usb.core.USBError as e:
+                    if e.errno != errno.ETIMEDOUT:
+                        raise
+                    break
             self.itf_req(INITIATE_CLEAR, 0, 1)
             for _ in range(50):
                 rsp = self.itf_req(CHECK_CLEAR_STATUS, 0, 2)
@@ -149,7 +174,7 @@ class Dut:
             self.dev.clear_halt(self.ep_in)
             self.idn()
             return
-        except (usb.core.USBError, AssertionError, IndexError) as e:
+        except (usb.core.USBError, AssertionError, IndexError, struct.error) as e:
             print(f'    recover: clear failed ({e}), resetting the port', flush=True)
         try:
             usb.util.dispose_resources(self.dev)
@@ -173,7 +198,7 @@ def expect(cond, msg):
 def next_write(d):
     """What the next Bulk-OUT write meets: 'stall', 'ack', or 'nak' (endpoint left unarmed)."""
     try:
-        d.write(d.hdr(DEV_DEP_MSG_OUT, 77, 4, attr=1) + b'nop\n', timeout=500)
+        d.write(d.hdr(DEV_DEP_MSG_OUT, PROBE_TAG, 4, attr=1) + b'nop\n', timeout=500)
         return 'ack'
     except usb.core.USBError as e:
         if e.errno == errno.EPIPE:
@@ -181,6 +206,26 @@ def next_write(d):
         if e.errno == errno.ETIMEDOUT:
             return 'nak'
         raise
+
+
+def table7_halt(d, what):
+    """A Table 7 error Halts bulk-OUT, the data received before the Halt discarded; 3.2.2.4 sets no deadline. A
+    DCD with no software NAK on bulk-OUT (nRF USBD) ACKs one more packet into its buffer before the class Halts
+    it, so one ACKed write is accepted and the next must stall. Returns whether one was ACKed, for table7_discarded."""
+    r = next_write(d)
+    acked = r == 'ack'
+    if acked:
+        r = next_write(d)
+    expect(r == 'stall', f'{what}: next write {r}{" after one ack" if acked else ""}, want stall')
+    return acked
+
+
+def table7_discarded(d, acked, what):
+    # The write ACKed before the Halt must not have been parsed: INITIATE_ABORT_BULK_OUT reports the latest
+    # Bulk-OUT bTag (Table 19), and wValue 0 matches no transfer, so it aborts nothing
+    if acked:
+        rsp = d.ep_req(INITIATE_ABORT_BULK_OUT, 0, d.ep_out, 2)
+        expect(rsp[1] != PROBE_TAG, f'{what}: the write ACKed before the Halt reached the device ({rsp.hex()})')
 
 
 def need_full_speed(d):
@@ -236,7 +281,7 @@ def t_trigger(d):
 
 
 def _abort_in_before_reply(d, tag):
-    d.send_msg(b'*IDN?\n')
+    # A request with no command before it: the example never answers, so nothing is queued when the abort lands
     d.request(tag=tag)
     rsp = d.ep_req(INITIATE_ABORT_BULK_IN, tag ^ 1, d.ep_in, 2)
     expect(rsp[0] == NOT_IN_PROGRESS, f'abort with another bTag: {rsp.hex()}, want TRANSFER_NOT_IN_PROGRESS')
@@ -244,9 +289,13 @@ def _abort_in_before_reply(d, tag):
     expect(rsp[0] == SUCCESS and rsp[1] == tag, f'INITIATE_ABORT_BULK_IN bTag {tag}: {rsp.hex()}')
     rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
     expect(rsp[0] == PENDING and rsp[1] & 1, f'CHECK before the short packet is read: {rsp.hex()}, want PENDING D0=1')
-    expect(len(d.read_pkt()) < d.mps, 'abort did not end with a short packet')
+    p = d.read_pkt()
+    expect(len(p) == 0, f'abort before any data: got a {len(p)}-byte packet, want a zero-length one')
     rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
-    expect(rsp[0] == SUCCESS and not rsp[1] & 1, f'CHECK after the short packet: {rsp.hex()}, want SUCCESS D0=0')
+    expect(rsp[0] == SUCCESS and not rsp[1] & 1 and struct.unpack_from('<I', rsp, 4)[0] == 0,
+           f'CHECK after the short packet: {rsp.hex()}, want SUCCESS D0=0 NBYTES_TXD 0')
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'second CHECK: {rsp.hex()}, want STATUS_SPLIT_NOT_IN_PROGRESS')
     d.idn()
 
 
@@ -260,6 +309,37 @@ def t_abort_in_low_tag(d):
     _abort_in_before_reply(d, 50)
 
 
+def t_abort_in_then_other_request(d):
+    """A completed abort followed by another class request instead of its CHECK_STATUS: the request is handled,
+    the CHECK_STATUS response discarded (4.2.1.1 rule 3a), and the device takes commands again."""
+    tag = d.request()
+    rsp = d.ep_req(INITIATE_ABORT_BULK_IN, tag, d.ep_in, 2)
+    expect(rsp[0] == SUCCESS, f'INITIATE_ABORT_BULK_IN {rsp.hex()}')
+    # PENDING here is the queued short packet's, not the application's: it must not outlive that packet
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == PENDING, f'CHECK before the short packet is read: {rsp.hex()}')
+    expect(len(d.read_pkt()) == 0, 'abort did not end with a zero-length packet')
+    rsp = d.itf_req(GET_CAPABILITIES, 0, 0x18)
+    expect(rsp[0] == SUCCESS, f'GET_CAPABILITIES after the abort completed: {rsp[:2].hex()}')
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK after another request: {rsp.hex()}, want SPLIT_NOT_IN_PROGRESS')
+    d.idn()
+
+
+def t_abort_in_then_clear_out_halt(d):
+    """CLEAR_FEATURE(bulk-OUT) between a completed abort and its CHECK_STATUS: the abort is still reported
+    complete (Tables 17, 29), and the device takes commands again."""
+    tag = d.request()
+    rsp = d.ep_req(INITIATE_ABORT_BULK_IN, tag, d.ep_in, 2)
+    expect(rsp[0] == SUCCESS, f'INITIATE_ABORT_BULK_IN {rsp.hex()}')
+    expect(len(d.read_pkt()) == 0, 'abort did not end with a zero-length packet')
+    d.dev.clear_halt(d.ep_out)
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == SUCCESS and not rsp[1] & 1 and struct.unpack_from('<I', rsp, 4)[0] == 0,
+           f'CHECK after CLEAR_FEATURE(bulk-OUT): {rsp.hex()}, want SUCCESS D0=0 NBYTES_TXD 0')
+    d.idn()
+
+
 def t_abort_in_mid_transfer(d):
     """Abort with a full packet in flight: it is sent, then a short packet (Table 26, 4.2.1.5 example);
     NBYTES_TXD is the data bytes the host received."""
@@ -270,11 +350,19 @@ def t_abort_in_mid_transfer(d):
     expect(len(first) == d.mps, f'first packet {len(first)} bytes')
     rsp = d.ep_req(INITIATE_ABORT_BULK_IN, tag, d.ep_in, 2)
     expect(rsp[0] == SUCCESS, f'INITIATE_ABORT_BULK_IN {rsp.hex()}')
+    # The abort's packets are still queued: any other class request answers STATUS_SPLIT_IN_PROGRESS and does
+    # nothing (4.2.1.1 rule 3a)
+    rsp = d.itf_req(INITIATE_CLEAR, 0, 1)
+    expect(rsp[0] == SPLIT_IN_PROGRESS, f'INITIATE_CLEAR during the abort: {rsp.hex()}, want SPLIT_IN_PROGRESS')
+    rsp = d.itf_req(GET_CAPABILITIES, 0, 0x18)
+    expect(rsp[0] == SPLIT_IN_PROGRESS, f'GET_CAPABILITIES during the abort: {rsp[:2].hex()}, want SPLIT_IN_PROGRESS')
     rest = d.read_transfer()
     rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
     sent = len(first) - 12 + sum(len(p) for p in rest)
     expect(rsp[0] == SUCCESS, f'CHECK_ABORT_BULK_IN_STATUS {rsp.hex()}')
     expect(struct.unpack_from('<I', rsp, 4)[0] == sent, f'NBYTES_TXD {rsp.hex()}, host received {sent}')
+    rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'the refused INITIATE_CLEAR started a clear: {rsp.hex()}')
 
 
 def t_abort_out(d):
@@ -288,7 +376,7 @@ def t_abort_out(d):
     rsp = d.ep_req(INITIATE_ABORT_BULK_OUT, 0, d.ep_out, 2)
     expect(rsp[0] == FAILED and rsp[1] == req_tag, f'abort with no transfer: {rsp.hex()}, want FAILED bTag {req_tag}')
     rsp = d.ep_req(CHECK_ABORT_BULK_OUT_STATUS, 0, d.ep_out, 8)
-    expect(rsp[0] != SUCCESS, f'CHECK_ABORT_BULK_OUT_STATUS with no abort: {rsp.hex()}')
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_ABORT_BULK_OUT_STATUS with no abort: {rsp.hex()}')
     if d.mps != 64:
         return
     d.write(d.hdr(DEV_DEP_MSG_OUT, 150, 200, attr=1) + bytes(d.mps - 12))  # first packet of 200 bytes
@@ -316,9 +404,9 @@ def t_header_errors(d):
     ]
     for pkt, what in cases:
         d.write(pkt)
-        r = next_write(d)
-        expect(r == 'stall', f'{what}: next write {r}, want stall')
+        acked = table7_halt(d, what)
         d.dev.clear_halt(d.ep_out)
+        table7_discarded(d, acked, what)
         d.idn()
 
 
@@ -329,17 +417,25 @@ def t_excess_data(d):
     raw = b''.join(d.read_transfer())
     expect(raw[1] == tag and raw[12:17] == b'ABCDE', f'aligned message, reply {raw[:20].hex()}')
     d.write(d.hdr(DEV_DEP_MSG_OUT, d.next_tag(), 4, attr=1) + b'WXYZ' + bytes(8))
-    r = next_write(d)
-    expect(r == 'stall', f'excess data: next write {r}, want stall')
+    acked = table7_halt(d, 'excess data')
+    _no_abort_to_check(d)
     d.dev.clear_halt(d.ep_out)
+    table7_discarded(d, acked, 'excess data')
 
 
 def t_short_transfer(d):
     """A transfer ending short of TransferSize Halts bulk-OUT (Table 7 index 4)."""
     d.write(d.hdr(DEV_DEP_MSG_OUT, d.next_tag(), 100, attr=1) + bytes(20))
-    r = next_write(d)
-    expect(r == 'stall', f'short transfer: next write {r}, want stall')
+    acked = table7_halt(d, 'short transfer')
+    _no_abort_to_check(d)
     d.dev.clear_halt(d.ep_out)
+    table7_discarded(d, acked, 'short transfer')
+
+
+def _no_abort_to_check(d):
+    # A Table 7 Halt is not an INITIATE_ABORT_BULK_OUT: its CHECK is unexpected (4.2.1.1 rule 6)
+    rsp = d.ep_req(CHECK_ABORT_BULK_OUT_STATUS, 0, d.ep_out, 8)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_ABORT_BULK_OUT_STATUS after a Halt: {rsp.hex()}')
 
 
 def t_clear_with_pending_in(d):
@@ -356,14 +452,67 @@ def t_clear_with_pending_in(d):
     rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
     expect(rsp[0] == SUCCESS and not rsp[1] & 1, f'CHECK_CLEAR_STATUS after the short packet: {rsp.hex()}')
     d.dev.clear_halt(d.ep_out)
-    d.idn()
+    # Straight to an abort before any reply: the cleared transfer's bytes must not show up in its NBYTES_TXD
+    _abort_in_before_reply(d, 77)
 
 
-def t_check_clear_without_initiate(d):
-    """CHECK_CLEAR_STATUS with no clear in progress does not report one completed."""
+def t_check_without_initiate(d):
+    """Every CHECK_STATUS without its INITIATE answers STATUS_SPLIT_NOT_IN_PROGRESS (4.2.1.1 rule 6)."""
     rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
-    expect(rsp[0] != SUCCESS, f'CHECK_CLEAR_STATUS without INITIATE_CLEAR: {rsp.hex()}')
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_CLEAR_STATUS: {rsp.hex()}')
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_ABORT_BULK_IN_STATUS: {rsp.hex()}')
+    rsp = d.ep_req(CHECK_ABORT_BULK_OUT_STATUS, 0, d.ep_out, 8)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_ABORT_BULK_OUT_STATUS: {rsp.hex()}')
     d.idn()
+
+
+def t_clear_then_other_request(d):
+    """A clear the application has finished, then another class request instead of CHECK_CLEAR_STATUS: the
+    request is handled and the clear's CHECK response discarded (4.2.1.1 rule 3a)."""
+    expect(d.itf_req(INITIATE_CLEAR, 0, 1)[0] == SUCCESS, 'INITIATE_CLEAR')
+    rsp = d.itf_req(GET_CAPABILITIES, 0, 0x18)
+    expect(rsp[0] == SUCCESS, f'GET_CAPABILITIES after the clear finished: {rsp[:2].hex()}')
+    rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
+    expect(rsp[0] == SPLIT_NOT_IN_PROGRESS, f'CHECK_CLEAR_STATUS after another request: {rsp.hex()}')
+    d.dev.clear_halt(d.ep_out)
+    d.idn()
+
+
+def t_clear_out_halt_during_clear(d):
+    """CLEAR_FEATURE(bulk-OUT) before the clear has finished: the clear still completes, short packet included
+    (Table 17: the INITIATE actions complete across a standard request)."""
+    need_full_speed(d)
+    d.send_msg(bytes(0x61 + i % 26 for i in range(200)))
+    d.request()
+    d.read_pkt()
+    expect(d.itf_req(INITIATE_CLEAR, 0, 1)[0] == SUCCESS, 'INITIATE_CLEAR')
+    d.dev.clear_halt(d.ep_out)
+    rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
+    expect(rsp[0] == PENDING and rsp[1] & 1, f'CHECK_CLEAR_STATUS with a packet queued: {rsp.hex()}')
+    pkts = d.read_transfer()
+    expect(len(pkts[-1]) < d.mps, 'no short packet')
+    rsp = d.itf_req(CHECK_CLEAR_STATUS, 0, 2)
+    expect(rsp[0] == SUCCESS, f'CHECK_CLEAR_STATUS after the short packet: {rsp.hex()}')
+    d.dev.clear_halt(d.ep_out)
+    d.idn()
+
+
+def t_clear_in_halt_during_abort(d):
+    """CLEAR_FEATURE(bulk-IN) during an abort drops the queued packet; the abort still ends with a short packet
+    and NBYTES_TXD counts only what the host received (Tables 17, 26, 29)."""
+    need_full_speed(d)
+    d.send_msg(bytes(0x41 + i % 26 for i in range(200)))
+    tag = d.request()
+    first = d.read_pkt()
+    rsp = d.ep_req(INITIATE_ABORT_BULK_IN, tag, d.ep_in, 2)
+    expect(rsp[0] == SUCCESS, f'INITIATE_ABORT_BULK_IN {rsp.hex()}')
+    d.dev.clear_halt(d.ep_in)
+    rest = d.read_transfer()
+    sent = len(first) - 12 + sum(len(p) for p in rest)
+    rsp = d.ep_req(CHECK_ABORT_BULK_IN_STATUS, 0, d.ep_in, 8)
+    expect(rsp[0] == SUCCESS and struct.unpack_from('<I', rsp, 4)[0] == sent,
+           f'CHECK_ABORT_BULK_IN_STATUS {rsp.hex()}, host received {sent}')
 
 
 def t_clear_out_halt_mid_reply(d):
@@ -380,7 +529,8 @@ def t_clear_out_halt_mid_reply(d):
 
 
 def t_clear_in_halt_mid_reply(d):
-    """CLEAR_FEATURE(bulk-IN) while a reply is sent drops it; bulk-OUT takes commands again."""
+    """CLEAR_FEATURE(bulk-IN) while a reply is sent drops it; bulk-OUT takes commands again, and the next
+    reply answers the next command, nothing of the dropped one."""
     need_full_speed(d)
     d.send_msg(bytes(0x40 + i % 20 for i in range(200)))
     d.request()
@@ -388,14 +538,22 @@ def t_clear_in_halt_mid_reply(d):
     d.dev.clear_halt(d.ep_in)
     r = next_write(d)
     expect(r == 'ack', f'write after CLEAR_FEATURE(bulk-IN): {r}')
+    # The probe's 'nop\n' is the new command; the example echoes it
+    tag = d.request()
+    raw = b''.join(d.read_transfer())
+    size = struct.unpack_from('<I', raw, 4)[0] if len(raw) >= 12 else -1
+    expect(raw[1:2] == bytes([tag]) and size == 4 and raw[12:16] == b'nop\n',
+           f'reply after CLEAR_FEATURE(bulk-IN): TransferSize {size}, {raw[:20].hex()}, want the 4-byte echo')
 
 
 CASES = [
     t_idn_tag_sweep, t_echo_sizes, t_indicator_pulse, t_read_stb, t_trigger,
-    t_abort_in_high_tag, t_abort_in_low_tag, t_abort_in_mid_transfer, t_abort_out,
+    t_abort_in_high_tag, t_abort_in_low_tag, t_abort_in_then_other_request, t_abort_in_then_clear_out_halt,
+    t_abort_in_mid_transfer, t_abort_out,
     t_header_errors, t_excess_data, t_short_transfer,
-    t_clear_with_pending_in, t_check_clear_without_initiate,
+    t_clear_with_pending_in, t_check_without_initiate,
     t_clear_out_halt_mid_reply, t_clear_in_halt_mid_reply,
+    t_clear_then_other_request, t_clear_out_halt_during_clear, t_clear_in_halt_during_abort,
 ]
 
 
@@ -420,12 +578,13 @@ def main():
             print(f'PASS  {name}', flush=True)
         except SkipCase as e:
             print(f'SKIP  {name}: {e}', flush=True)
-        except (AssertionError, usb.core.USBError) as e:
+        except (AssertionError, usb.core.USBError, IndexError, struct.error) as e:
+            # IndexError, struct.error: a response shorter than its header
             fails.append(name)
-            print(f'FAIL  {name}: {e}', flush=True)
+            print(f'FAIL  {name}: {type(e).__name__}: {e}', flush=True)
         try:
             d.recover()
-        except (usb.core.USBError, AssertionError, RuntimeError) as e:
+        except (usb.core.USBError, AssertionError, RuntimeError, IndexError, struct.error) as e:
             print(f'device lost after {name}: {e}', flush=True)
             return 1
     print(f'{len(fails)} failed: {fails}' if fails else 'all passed', flush=True)
