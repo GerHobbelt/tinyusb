@@ -20,8 +20,7 @@
 
 /*
  * In the case of single-CPU "no OS", this task is never preempted other than by
- * interrupts, and the USBTMC code isn't called by interrupts, so all is OK. For "no OS",
- * the mutex structure's main effect is to disable the USB interrupts.
+ * interrupts, and the USBTMC code isn't called by interrupts, so all is OK.
  * With an OS, this class driver uses the OSAL to perform locking. The code uses a single lock
  * and does not call outside of this class with a lock held, so deadlocks won't happen.
  */
@@ -43,7 +42,6 @@
 
 
 // TODO:
-// USBTMC 3.2.2 error conditions not strictly followed
 // No local lock-out, REN, or GTL.
 // Clear message available status byte at the correct time? (488 4.3.1.3)
 // Ability to defer status byte transmission
@@ -89,6 +87,14 @@ typedef enum {
   STATE_NUM_STATES
 } usbtmcd_state_enum;
 
+// The INITIATE request whose CHECK_STATUS is expected (USBTMC 1.0 4.2.1.1)
+typedef enum {
+  SPLIT_NONE,
+  SPLIT_ABORT_BULK_OUT,
+  SPLIT_ABORT_BULK_IN,
+  SPLIT_CLEAR,
+} usbtmcd_split_enum;
+
 #if (CFG_TUD_USBTMC_ENABLE_488)
 typedef usbtmc_response_capabilities_488_t usbtmc_capabilities_specific_t;
 #else
@@ -99,21 +105,23 @@ typedef usbtmc_response_capabilities_t usbtmc_capabilities_specific_t;
 typedef struct
 {
   volatile usbtmcd_state_enum state;
+  usbtmcd_split_enum split;
 
   uint8_t itf_id;
   uint8_t rhport;
   uint8_t ep_bulk_in;
   uint8_t ep_bulk_out;
   uint8_t ep_int_in;
-  uint32_t ep_bulk_in_wMaxPacketSize;
-  uint32_t ep_bulk_out_wMaxPacketSize;
+  uint32_t ep_bulk_in_mps;
+  uint32_t ep_bulk_out_mps;
   uint32_t transfer_size_remaining;// also used for requested length for bulk IN.
-  uint32_t transfer_size_sent;     // To keep track of data bytes that have been queued in FIFO (not header bytes)
+  uint32_t transfer_size_sent;     // message data bytes received (Bulk-OUT) or sent to the host (Bulk-IN, not header bytes)
+  uint32_t in_flight;              // message data bytes in the Bulk-IN packet queued, counted as sent once it completes
 
-  uint8_t lastBulkOutTag;// used for aborts (mostly)
-  uint8_t lastBulkInTag; // used for aborts (mostly)
+  uint8_t last_bulk_out_tag;// used for aborts (mostly)
+  uint8_t last_bulk_in_tag; // used for aborts (mostly)
 
-  uint8_t const *devInBuffer;// pointer to application-layer used for transmissions
+  uint8_t const *dev_in_buffer;// pointer to application-layer used for transmissions
 
   usbtmc_capabilities_specific_t const *capabilities;
 } usbtmc_interface_state_t;
@@ -137,9 +145,10 @@ CFG_TUD_MEM_SECTION static usbtmc_epbuf_t usbtmc_epbuf;
 
 // We need all headers to fit in a single packet in this implementation, 32 bytes will fit all standard USBTMC headers
 TU_VERIFY_STATIC(USBTMCD_BUFFER_SIZE >= 32u, "USBTMC dev buffer size too small");
+TU_VERIFY_STATIC(CFG_TUD_USBTMC_INT_EP_SIZE >= 2u, "USBTMC interrupt buffer size too small");
 
-static bool handle_devMsgOutStart(uint8_t rhport, void *data, size_t len);
-static bool handle_devMsgOut(uint8_t rhport, void *data, size_t len, size_t packetLen);
+static bool handle_dev_msg_out_start(uint8_t rhport, void *data, size_t len);
+static bool handle_dev_msg_out(uint8_t rhport, void *data, size_t len, size_t packet_len);
 
 
 // USBTMC Device Callbacks weak implementations
@@ -161,34 +170,39 @@ TU_ATTR_WEAK bool tud_usbtmc_msg_trigger_cb(usbtmc_msg_generic_t* msg) {
 #endif
 
 #ifndef NDEBUG
-tu_static uint8_t termChar;
+tu_static uint8_t term_char;
 #endif
 
-tu_static uint8_t termCharRequested = false;
+tu_static uint8_t term_char_requested = false;
 
-tu_static bool usbtmcVendorSpecificRequested = false;
+tu_static bool vendor_specific_requested = false;
 
 #if OSAL_MUTEX_REQUIRED
-static OSAL_MUTEX_DEF(usbtmcLockBuffer);
+static OSAL_MUTEX_DEF(usbtmc_mutex_def);
 #endif
-osal_mutex_t usbtmcLock;
+static osal_mutex_t usbtmc_mutex;
 
-// Our own private lock, mostly for the state variable.
-#define criticalEnter() \
-  do { (void) osal_mutex_lock(usbtmcLock, OSAL_TIMEOUT_WAIT_FOREVER); } while (0)
-#define criticalLeave() \
-  do { (void) osal_mutex_unlock(usbtmcLock); } while (0)
+// The lock guards usbtmc_state.state, which the application changes too (tud_usbtmc_transmit_dev_msg_data(),
+// tud_usbtmc_start_bus_read()). Every write goes through change_state() or a block between
+// usbtmc_lock() and usbtmc_unlock(). A state change and the endpoint transfer or stall it implies are made
+// in one locked block, so the other task never sees one without the other. usbd's endpoint functions take
+// no lock of ours; application callbacks are never called with the lock held.
+TU_ATTR_ALWAYS_INLINE static inline void usbtmc_lock(void) {
+  (void) osal_mutex_lock(usbtmc_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
+}
 
-static bool atomicChangeState(usbtmcd_state_enum expectedState, usbtmcd_state_enum newState) {
-  bool ret = true;
-  criticalEnter();
-  usbtmcd_state_enum oldState = usbtmc_state.state;
-  if (oldState == expectedState) {
-    usbtmc_state.state = newState;
-  } else {
-    ret = false;
+TU_ATTR_ALWAYS_INLINE static inline void usbtmc_unlock(void) {
+  (void) osal_mutex_unlock(usbtmc_mutex);
+}
+
+// Move from expected to new_state, false if the state is no longer expected
+static bool change_state(usbtmcd_state_enum expected, usbtmcd_state_enum new_state) {
+  usbtmc_lock();
+  bool const ret = (usbtmc_state.state == expected);
+  if (ret) {
+    usbtmc_state.state = new_state;
   }
-  criticalLeave();
+  usbtmc_unlock();
   return ret;
 }
 
@@ -203,7 +217,7 @@ bool tud_usbtmc_transmit_dev_msg_data(
     const void *data, size_t len,
     bool endOfMessage,
     bool usingTermChar) {
-  const unsigned int txBufLen = USBTMCD_BUFFER_SIZE;
+  const unsigned int tx_buf_len = USBTMCD_BUFFER_SIZE;
 
 #ifndef NDEBUG
   TU_ASSERT(len > 0u);
@@ -211,47 +225,57 @@ bool tud_usbtmc_transmit_dev_msg_data(
   TU_ASSERT(usbtmc_state.transfer_size_sent == 0u);
   if (usingTermChar) {
     TU_ASSERT(usbtmc_state.capabilities->bmDevCapabilities.canEndBulkInOnTermChar);
-    TU_ASSERT(termCharRequested);
-    TU_ASSERT(((uint8_t const *) data)[len - 1u] == termChar);
+    TU_ASSERT(term_char_requested);
+    TU_ASSERT(((uint8_t const *) data)[len - 1u] == term_char);
   }
 #endif
 
   TU_VERIFY(usbtmc_state.state == STATE_TX_REQUESTED);
   usbtmc_msg_dev_dep_msg_in_header_t *hdr = (usbtmc_msg_dev_dep_msg_in_header_t *) usbtmc_epbuf.epin;
   tu_varclr(hdr);
-  if (usbtmcVendorSpecificRequested) {
+  if (vendor_specific_requested) {
     hdr->header.MsgID = USBTMC_MSGID_VENDOR_SPECIFIC_IN;
   } else {
     hdr->header.MsgID = USBTMC_MSGID_DEV_DEP_MSG_IN;
   }
-  hdr->header.bTag = usbtmc_state.lastBulkInTag;
-  hdr->header.bTagInverse = (uint8_t) ~(usbtmc_state.lastBulkInTag);
+  hdr->header.bTag = usbtmc_state.last_bulk_in_tag;
+  hdr->header.bTagInverse = (uint8_t) ~(usbtmc_state.last_bulk_in_tag);
   hdr->TransferSize = len;
   hdr->bmTransferAttributes.EOM = endOfMessage;
   hdr->bmTransferAttributes.UsingTermChar = usingTermChar;
 
   // Copy in the header
-  const size_t headerLen = sizeof(*hdr);
-  const size_t dataLen = ((headerLen + hdr->TransferSize) <= txBufLen) ? len : (txBufLen - headerLen);
-  const size_t packetLen = headerLen + dataLen;
+  const size_t header_len = sizeof(*hdr);
+  const size_t data_len = ((header_len + hdr->TransferSize) <= tx_buf_len) ? len : (tx_buf_len - header_len);
+  const size_t packet_len = header_len + data_len;
 
-  memcpy((uint8_t *) (usbtmc_epbuf.epin) + headerLen, data, dataLen);
-  usbtmc_state.transfer_size_remaining = len - dataLen;
-  usbtmc_state.transfer_size_sent = dataLen;
-  usbtmc_state.devInBuffer = (uint8_t const *) data + (dataLen);
+  memcpy((uint8_t *) (usbtmc_epbuf.epin) + header_len, data, data_len);
 
-  bool stateChanged =
-      atomicChangeState(STATE_TX_REQUESTED, (packetLen >= txBufLen) ? STATE_TX_INITIATED : STATE_TX_SHORTED);
-  TU_VERIFY(stateChanged);
-  TU_VERIFY(usbd_edpt_xfer(usbtmc_state.rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) packetLen, false));
-  return true;
+  // The state change and the transfer are one step against an abort or a clear on the USB task.
+  // A full packet doesn't terminate the transfer, a short one must follow (USBTMC 1.0 3.3 rule 10). The buffer
+  // can hold several packets, e.g. a high-speed capable device enumerated at full speed.
+  usbtmc_lock();
+  bool ret = (usbtmc_state.state == STATE_TX_REQUESTED);
+  if (ret) {
+    usbtmc_state.transfer_size_remaining = len - data_len;
+    usbtmc_state.in_flight = data_len;
+    usbtmc_state.dev_in_buffer = (uint8_t const *) data + data_len;
+    usbtmc_state.state = ((packet_len % usbtmc_state.ep_bulk_in_mps) == 0) ? STATE_TX_INITIATED : STATE_TX_SHORTED;
+    ret = usbd_edpt_xfer(usbtmc_state.rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) packet_len, false);
+    if (!ret) {
+      usbtmc_state.state = STATE_TX_REQUESTED;
+    }
+  }
+  usbtmc_unlock();
+  return ret;
 }
 
 bool tud_usbtmc_transmit_notification_data(const void *data, size_t len) {
 #ifndef NDEBUG
   TU_ASSERT(len > 0);
-  TU_ASSERT(usbtmc_state.ep_int_in != 0);
 #endif
+  // No interrupt endpoint, or not configured yet / after a bus reset: never claim endpoint 0x00
+  TU_VERIFY(usbtmc_state.ep_int_in != 0);
   TU_VERIFY(usbd_edpt_claim(usbtmc_state.rhport, usbtmc_state.ep_int_in));
 
   if (tu_memcpy_s(usbtmc_epbuf.epnotif, CFG_TUD_USBTMC_INT_EP_SIZE, data, len) != 0) {
@@ -272,12 +296,12 @@ void usbtmcd_init_cb(void) {
   #endif
 #endif
 
-  usbtmcLock = osal_mutex_create(&usbtmcLockBuffer);
+  usbtmc_mutex = osal_mutex_create(&usbtmc_mutex_def);
 }
 
 bool usbtmcd_deinit(void) {
 #if OSAL_MUTEX_REQUIRED
-  osal_mutex_delete(usbtmcLock);
+  osal_mutex_delete(usbtmc_mutex);
 #endif
   return true;
 }
@@ -306,7 +330,7 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
   usbtmc_state.itf_id = itf_desc->bInterfaceNumber;
   usbtmc_state.rhport = rhport;
 
-  while (found_endpoints < itf_desc->bNumEndpoints && drv_len <= max_len) {
+  while (found_endpoints < itf_desc->bNumEndpoints && drv_len < max_len) {
     if (TUSB_DESC_ENDPOINT == p_desc[DESC_OFFSET_TYPE]) {
       tusb_desc_endpoint_t const *ep_desc = (tusb_desc_endpoint_t const *) p_desc;
       switch (ep_desc->bmAttributes.xfer) {
@@ -315,18 +339,16 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
           TU_ASSERT((USBTMCD_BUFFER_SIZE % tu_edpt_packet_size(ep_desc)) == 0, 0);
           if (tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN) {
             usbtmc_state.ep_bulk_in = ep_desc->bEndpointAddress;
-            usbtmc_state.ep_bulk_in_wMaxPacketSize = tu_edpt_packet_size(ep_desc);
+            usbtmc_state.ep_bulk_in_mps = tu_edpt_packet_size(ep_desc);
           } else {
             usbtmc_state.ep_bulk_out = ep_desc->bEndpointAddress;
-            usbtmc_state.ep_bulk_out_wMaxPacketSize = tu_edpt_packet_size(ep_desc);
+            usbtmc_state.ep_bulk_out_mps = tu_edpt_packet_size(ep_desc);
           }
 
           break;
         case TUSB_XFER_INTERRUPT:
-#ifndef NDEBUG
           TU_ASSERT(tu_edpt_dir(ep_desc->bEndpointAddress) == TUSB_DIR_IN, 0);
           TU_ASSERT(usbtmc_state.ep_int_in == 0, 0);
-#endif
           usbtmc_state.ep_int_in = ep_desc->bEndpointAddress;
           break;
         default:
@@ -340,10 +362,10 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
     p_desc = tu_desc_next(p_desc);
   }
 
-// bulk endpoints are required, but interrupt IN is optional
-#ifndef NDEBUG
+  // bulk endpoints are required, but interrupt IN is optional
   TU_ASSERT(usbtmc_state.ep_bulk_in != 0, 0);
   TU_ASSERT(usbtmc_state.ep_bulk_out != 0, 0);
+#ifndef NDEBUG
   if (itf_desc->bNumEndpoints == 2) {
     TU_ASSERT(usbtmc_state.ep_int_in == 0, 0);
   } else if (itf_desc->bNumEndpoints == 3) {
@@ -356,8 +378,8 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
   }
   #endif
 #endif
-  atomicChangeState(STATE_CLOSED, STATE_NAK);
-  tud_usbtmc_open_cb(itf_desc->iInterface);
+  change_state(STATE_CLOSED, STATE_NAK);
+  tud_usbtmc_open_cb(itf_desc->bInterfaceNumber);
 
   return drv_len;
 }
@@ -368,62 +390,87 @@ uint16_t usbtmcd_open_cb(uint8_t rhport, tusb_desc_interface_t const *itf_desc, 
 // in the NAK state and successfully transitioned to the ACK wait
 // state.
 bool tud_usbtmc_start_bus_read(void) {
-  usbtmcd_state_enum oldState = usbtmc_state.state;
-  switch (oldState) {
+  bool ret = false;
+  usbtmc_lock();
+  usbtmcd_state_enum const old_state = usbtmc_state.state;
+  switch (old_state) {
     // These may transition to IDLE
     case STATE_NAK:
     case STATE_ABORTING_BULK_IN_ABORTED:
-      TU_VERIFY(atomicChangeState(oldState, STATE_IDLE));
-      break;
     // When receiving, let it remain receiving
     case STATE_RCV:
+      // Already armed (or Halted) is the "already in an ACK state" above, not a reason to assert in usbd
+      if (!usbd_edpt_busy(usbtmc_state.rhport, usbtmc_state.ep_bulk_out)) {
+        // IDLE before the transfer: its completion may run on the USB task as soon as it is queued
+        usbtmc_state.state = (old_state == STATE_RCV) ? STATE_RCV : STATE_IDLE;
+        ret = usbd_edpt_xfer(usbtmc_state.rhport, usbtmc_state.ep_bulk_out, usbtmc_epbuf.epout,
+                             (uint16_t) usbtmc_state.ep_bulk_out_mps, false);
+        if (!ret) {
+          usbtmc_state.state = old_state;
+        }
+      }
       break;
     default:
-      return false;
+      break;
   }
-  TU_VERIFY(usbd_edpt_xfer(usbtmc_state.rhport, usbtmc_state.ep_bulk_out, usbtmc_epbuf.epout, (uint16_t) usbtmc_state.ep_bulk_out_wMaxPacketSize, false));
-  return true;
+  usbtmc_unlock();
+  return ret;
 }
 
 void usbtmcd_reset_cb(uint8_t rhport) {
   (void) rhport;
   usbtmc_capabilities_specific_t const *capabilities = tud_usbtmc_get_capabilities_cb();
 
-  criticalEnter();
+  usbtmc_lock();
   tu_varclr(&usbtmc_state);
   usbtmc_state.capabilities = capabilities;
   usbtmc_state.itf_id = 0xFFu;
-  criticalLeave();
+  usbtmc_unlock();
 }
 
-static bool handle_devMsgOutStart(uint8_t rhport, void *data, size_t len) {
-  (void) rhport;
-  // return true upon failure, as we can assume error is being handled elsewhere.
-  TU_VERIFY(atomicChangeState(STATE_IDLE, STATE_RCV), true);
-  usbtmc_state.transfer_size_sent = 0u;
-
+static bool handle_dev_msg_out_start(uint8_t rhport, void *data, size_t len) {
   // must be a header, should have been confirmed before calling here.
   usbtmc_msg_request_dev_dep_out *msg = (usbtmc_msg_request_dev_dep_out *) data;
+  TU_VERIFY(msg->TransferSize > 0u); // USBTMC 1.0 Tables 3 and 5
+
+  // return true upon failure, as we can assume error is being handled elsewhere.
+  TU_VERIFY(change_state(STATE_IDLE, STATE_RCV), true);
+  usbtmc_state.transfer_size_sent = 0u;
   usbtmc_state.transfer_size_remaining = msg->TransferSize;
   TU_VERIFY(tud_usbtmc_msgBulkOut_start_cb(msg));
 
-  TU_VERIFY(handle_devMsgOut(rhport, (uint8_t *) data + sizeof(*msg), len - sizeof(*msg), len));
-  usbtmc_state.lastBulkOutTag = msg->header.bTag;
+  TU_VERIFY(handle_dev_msg_out(rhport, (uint8_t *) data + sizeof(*msg), len - sizeof(*msg), len));
   return true;
 }
 
-static bool handle_devMsgOut(uint8_t rhport, void *data, size_t len, size_t packetLen) {
-  (void) rhport;
+static bool handle_dev_msg_out(uint8_t rhport, void *data, size_t len, size_t packet_len) {
   // return true upon failure, as we can assume error is being handled elsewhere.
   TU_VERIFY(usbtmc_state.state == STATE_RCV, true);
 
-  bool shortPacket = (packetLen < usbtmc_state.ep_bulk_out_wMaxPacketSize);
+  bool short_packet = (packet_len < usbtmc_state.ep_bulk_out_mps);
 
   // Packet is to be considered complete when we get enough data or at a short packet.
-  bool atEnd = false;
-  if (len >= usbtmc_state.transfer_size_remaining || shortPacket) {
-    atEnd = true;
-    TU_VERIFY(atomicChangeState(STATE_RCV, STATE_NAK));
+  bool at_end = false;
+  if (len >= usbtmc_state.transfer_size_remaining || short_packet) {
+    at_end = true;
+    // Message data starts 4-byte aligned in every packet, so up to 3 alignment bytes may follow the last data byte.
+    // A transfer ending short of TransferSize, or carrying more than the data and alignment bytes, must Halt
+    // bulk-OUT, the received bytes are still forwarded (USBTMC 1.0 Table 7 indexes 4 and 6).
+    uint32_t const alignment = (4u - (usbtmc_state.transfer_size_remaining & 3u)) & 3u;
+    if ((len < usbtmc_state.transfer_size_remaining) ||
+        (len - usbtmc_state.transfer_size_remaining > alignment)) {
+      // Halted until CLEAR_FEATURE as for an abort, tud_usbtmc_start_bus_read() refuses to arm until then
+      usbtmc_lock();
+      bool const in_rcv = (usbtmc_state.state == STATE_RCV);
+      if (in_rcv) {
+        usbtmc_state.state = STATE_ABORTING_BULK_OUT;
+        usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
+      }
+      usbtmc_unlock();
+      TU_VERIFY(in_rcv);
+    } else {
+      TU_VERIFY(change_state(STATE_RCV, STATE_NAK));
+    }
   }
 
   len = tu_min32(len, usbtmc_state.transfer_size_remaining);
@@ -432,7 +479,7 @@ static bool handle_devMsgOut(uint8_t rhport, void *data, size_t len, size_t pack
   usbtmc_state.transfer_size_sent += len;
 
   // App may (should?) call the wait_for_bus() command at this point
-  if (!tud_usbtmc_msg_data_cb(data, len, atEnd)) {
+  if (!tud_usbtmc_msg_data_cb(data, len, at_end)) {
     // TODO: Go to an error state upon failure other than just stalling the EP?
     return false;
   }
@@ -441,104 +488,103 @@ static bool handle_devMsgOut(uint8_t rhport, void *data, size_t len, size_t pack
   return true;
 }
 
-static bool handle_devMsgIn(void *data, size_t len) {
+static bool handle_dev_msg_in(void *data, size_t len) {
   TU_VERIFY(len == sizeof(usbtmc_msg_request_dev_dep_in));
   usbtmc_msg_request_dev_dep_in *msg = (usbtmc_msg_request_dev_dep_in *) data;
-  bool stateChanged = atomicChangeState(STATE_IDLE, STATE_TX_REQUESTED);
-  TU_VERIFY(stateChanged);
-  usbtmc_state.lastBulkInTag = msg->header.bTag;
+  TU_VERIFY(msg->TransferSize > 0u); // USBTMC 1.0 Tables 4 and 6
+  TU_VERIFY(!msg->bmTransferAttributes.TermCharEnabled ||
+            usbtmc_state.capabilities->bmDevCapabilities.canEndBulkInOnTermChar);
+
+  bool state_changed = change_state(STATE_IDLE, STATE_TX_REQUESTED);
+  TU_VERIFY(state_changed);
+  usbtmc_state.last_bulk_in_tag = msg->header.bTag;
   usbtmc_state.transfer_size_remaining = msg->TransferSize;
   usbtmc_state.transfer_size_sent = 0u;
 
-  termCharRequested = msg->bmTransferAttributes.TermCharEnabled;
+  term_char_requested = msg->bmTransferAttributes.TermCharEnabled;
 
 #ifndef NDEBUG
-  termChar = msg->TermChar;
+  term_char = msg->TermChar;
 #endif
-
-  if (termCharRequested)
-    TU_VERIFY(usbtmc_state.capabilities->bmDevCapabilities.canEndBulkInOnTermChar);
 
   TU_VERIFY(tud_usbtmc_msgBulkIn_request_cb(msg));
   return true;
+}
+
+// First packet of a Bulk-OUT transfer. Returning false Halts bulk-OUT, as a Table 7 error requires (USBTMC 1.0 3.2.2.4)
+static bool handle_msg_out_header(uint8_t rhport, usbtmc_msg_generic_t *msg, uint32_t len) {
+  TU_VERIFY(len >= sizeof(usbtmc_msg_generic_t));
+  TU_VERIFY(msg->header.bTag == (uint8_t) ~(msg->header.bTagInverse));
+  TU_VERIFY(msg->header.bTag != 0x00);
+
+  // Reported by INITIATE_ABORT_BULK_OUT as the current or most recent Bulk-OUT transfer (USBTMC 1.0 Table 19)
+  usbtmc_state.last_bulk_out_tag = msg->header.bTag;
+
+  switch (msg->header.MsgID) {
+    case USBTMC_MSGID_DEV_DEP_MSG_OUT:
+      vendor_specific_requested = false;
+      return handle_dev_msg_out_start(rhport, msg, len);
+
+    case USBTMC_MSGID_DEV_DEP_MSG_IN:
+      vendor_specific_requested = false;
+      return handle_dev_msg_in(msg, len);
+
+#if (CFG_TUD_USBTMC_ENABLE_488)
+    case USBTMC_MSGID_USB488_TRIGGER:
+      // Unlike the messages above, TRIGGER is complete on arrival and has no response, so nothing else
+      // will move us out of STATE_IDLE. Do it here, otherwise the tud_usbtmc_start_bus_read() below (and
+      // any call the application makes from its callback) is a no-op and the bulk-OUT endpoint is left
+      // un-armed, silently timing out every subsequent host transfer.
+      TU_VERIFY(change_state(STATE_IDLE, STATE_NAK));
+
+      // Spec says we halt the EP if we didn't declare we support it; do the same when the application
+      // rejects the trigger.
+      TU_VERIFY(usbtmc_state.capabilities->bmIntfcCapabilities488.supportsTrigger);
+      TU_VERIFY(tud_usbtmc_msg_trigger_cb(msg));
+      // Result deliberately ignored: false here means the endpoint is already armed - either the
+      // application re-armed it from its callback, or a transfer is still queued - not that arming
+      // failed. Stalling on it would halt a healthy endpoint.
+      tud_usbtmc_start_bus_read();
+      return true;
+#endif
+
+    case USBTMC_MSGID_VENDOR_SPECIFIC_MSG_OUT:
+      vendor_specific_requested = true;
+      return handle_dev_msg_out_start(rhport, msg, len);
+
+    case USBTMC_MSGID_VENDOR_SPECIFIC_IN:
+      vendor_specific_requested = true;
+      return handle_dev_msg_in(msg, len);
+
+    default:
+      return false;
+  }
 }
 
 bool usbtmcd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   TU_VERIFY(result == XFER_RESULT_SUCCESS);
   //uart_tx_str_sync("TMC XFER CB\r\n");
   if (usbtmc_state.state == STATE_CLEARING) {
-    return true; /* I think we can ignore everything here */
+    // A queued Bulk-IN packet can't be flushed: a full one is followed by a short packet to
+    // terminate its transfer (USBTMC 1.0 Table 32 step 4b). Ignore everything else.
+    if ((ep_addr == usbtmc_state.ep_bulk_in) && (xferred_bytes != 0u) &&
+        ((xferred_bytes % usbtmc_state.ep_bulk_in_mps) == 0u)) {
+      TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, 0u, false));
+    }
+    return true;
   }
 
   if (ep_addr == usbtmc_state.ep_bulk_out) {
-    usbtmc_msg_generic_t *msg = NULL;
-
     switch (usbtmc_state.state) {
-      case STATE_IDLE: {
-        TU_VERIFY(xferred_bytes >= sizeof(usbtmc_msg_generic_t));
-        msg = (usbtmc_msg_generic_t *) (usbtmc_epbuf.epout);
-        uint8_t invInvTag = (uint8_t) ~(msg->header.bTagInverse);
-        TU_VERIFY(msg->header.bTag == invInvTag);
-        TU_VERIFY(msg->header.bTag != 0x00);
-
-        switch (msg->header.MsgID) {
-          case USBTMC_MSGID_DEV_DEP_MSG_OUT:
-            usbtmcVendorSpecificRequested = false;
-            if (!handle_devMsgOutStart(rhport, msg, xferred_bytes)) {
-              usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
-              return false;
-            }
-            break;
-
-          case USBTMC_MSGID_DEV_DEP_MSG_IN:
-            usbtmcVendorSpecificRequested = false;
-            TU_VERIFY(handle_devMsgIn(msg, xferred_bytes));
-            break;
-
-#if (CFG_TUD_USBTMC_ENABLE_488)
-          case USBTMC_MSGID_USB488_TRIGGER:
-            // Unlike the messages above, TRIGGER is complete on arrival and has no response, so nothing else
-            // will move us out of STATE_IDLE. Do it here, otherwise the tud_usbtmc_start_bus_read() below (and
-            // any call the application makes from its callback) is a no-op and the bulk-OUT endpoint is left
-            // un-armed, silently timing out every subsequent host transfer.
-            TU_VERIFY(atomicChangeState(STATE_IDLE, STATE_NAK));
-
-            // Spec says we halt the EP if we didn't declare we support it; do the same when the application
-            // rejects the trigger. The callback result must not be wrapped in TU_VERIFY() here: returning
-            // early would skip both the stall and the re-arm below.
-            if (!usbtmc_state.capabilities->bmIntfcCapabilities488.supportsTrigger ||
-                !tud_usbtmc_msg_trigger_cb(msg)) {
-              usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
-              return false;
-            }
-            // Result deliberately ignored: false here means the endpoint is already armed - either the
-            // application re-armed it from its callback, or a transfer is still queued - not that arming
-            // failed. Stalling on it would halt a healthy endpoint.
-            tud_usbtmc_start_bus_read();
-
-            break;
-#endif
-          case USBTMC_MSGID_VENDOR_SPECIFIC_MSG_OUT:
-            usbtmcVendorSpecificRequested = true;
-            if (!handle_devMsgOutStart(rhport, msg, xferred_bytes)) {
-              usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
-              return false;
-            }
-            break;
-
-          case USBTMC_MSGID_VENDOR_SPECIFIC_IN:
-            usbtmcVendorSpecificRequested = true;
-            TU_VERIFY(handle_devMsgIn(msg, xferred_bytes));
-            break;
-
-          default:
-            usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
-            return false;
+      case STATE_IDLE:
+        if (!handle_msg_out_header(rhport, (usbtmc_msg_generic_t *) usbtmc_epbuf.epout, xferred_bytes)) {
+          usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
+          return false;
         }
         return true;
-      }
+
       case STATE_RCV:
-        if (!handle_devMsgOut(rhport, usbtmc_epbuf.epout, xferred_bytes, xferred_bytes)) {
+        if (!handle_dev_msg_out(rhport, usbtmc_epbuf.epout, xferred_bytes, xferred_bytes)) {
           usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
           return false;
         }
@@ -557,47 +603,52 @@ bool usbtmcd_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t result, uint
         return false;
     }
   } else if (ep_addr == usbtmc_state.ep_bulk_in) {
+    // The queued packet reached the host
+    usbtmc_state.transfer_size_sent += usbtmc_state.in_flight;
+    usbtmc_state.in_flight = 0;
+
     switch (usbtmc_state.state) {
       case STATE_TX_SHORTED:
-        TU_VERIFY(atomicChangeState(STATE_TX_SHORTED, STATE_NAK));
+        TU_VERIFY(change_state(STATE_TX_SHORTED, STATE_NAK));
         TU_VERIFY(tud_usbtmc_msgBulkIn_complete_cb());
         break;
 
       case STATE_TX_INITIATED:
         if (usbtmc_state.transfer_size_remaining >= USBTMCD_BUFFER_SIZE) {
           // Copy buffer to ensure alignment correctness
-          memcpy(usbtmc_epbuf.epin, usbtmc_state.devInBuffer, USBTMCD_BUFFER_SIZE);
-          TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, USBTMCD_BUFFER_SIZE, false));
-          usbtmc_state.devInBuffer += USBTMCD_BUFFER_SIZE;
+          memcpy(usbtmc_epbuf.epin, usbtmc_state.dev_in_buffer, USBTMCD_BUFFER_SIZE);
+          usbtmc_state.dev_in_buffer += USBTMCD_BUFFER_SIZE;
           usbtmc_state.transfer_size_remaining -= USBTMCD_BUFFER_SIZE;
-          usbtmc_state.transfer_size_sent += USBTMCD_BUFFER_SIZE;
+          usbtmc_state.in_flight = USBTMCD_BUFFER_SIZE;
+          TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, USBTMCD_BUFFER_SIZE, false));
         } else// last packet
         {
-          size_t packetLen = usbtmc_state.transfer_size_remaining;
-          memcpy(usbtmc_epbuf.epin, usbtmc_state.devInBuffer, usbtmc_state.transfer_size_remaining);
-          usbtmc_state.transfer_size_sent += packetLen;
+          size_t packet_len = usbtmc_state.transfer_size_remaining;
+          memcpy(usbtmc_epbuf.epin, usbtmc_state.dev_in_buffer, usbtmc_state.transfer_size_remaining);
+          usbtmc_state.in_flight = packet_len;
           usbtmc_state.transfer_size_remaining = 0;
-          usbtmc_state.devInBuffer = NULL;
-          TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) packetLen, false));
-          if (((packetLen % usbtmc_state.ep_bulk_in_wMaxPacketSize) != 0) || (packetLen == 0)) {
-            usbtmc_state.state = STATE_TX_SHORTED;
+          usbtmc_state.dev_in_buffer = NULL;
+          if (((packet_len % usbtmc_state.ep_bulk_in_mps) != 0) || (packet_len == 0)) {
+            (void) change_state(STATE_TX_INITIATED, STATE_TX_SHORTED);
           }
+          TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) packet_len, false));
         }
         return true;
 
       case STATE_ABORTING_BULK_IN:
-        // need to send short packet  (ZLP?)
+        // The full packet in flight has gone, terminate the transfer with a short packet
+        (void) change_state(STATE_ABORTING_BULK_IN, STATE_ABORTING_BULK_IN_SHORTED);
         TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) 0u, false));
-        usbtmc_state.state = STATE_ABORTING_BULK_IN_SHORTED;
         return true;
 
       case STATE_ABORTING_BULK_IN_SHORTED:
-        /* Done. :)*/
-        usbtmc_state.state = STATE_ABORTING_BULK_IN_ABORTED;
+        // The short packet has been read, the abort is complete
+        (void) change_state(STATE_ABORTING_BULK_IN_SHORTED, STATE_ABORTING_BULK_IN_ABORTED);
         return true;
 
       default:
-        TU_ASSERT(false);
+        // Last packet of a transfer the host has since dropped, e.g. CLEAR_FEATURE while clearing
+        return true;
     }
   } else if (ep_addr == usbtmc_state.ep_int_in) {
     TU_VERIFY(tud_usbtmc_notification_complete_cb());
@@ -613,10 +664,7 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
   // nothing to do with DATA and ACK stage
   if (stage != CONTROL_STAGE_SETUP) return true;
 
-  uint8_t tmcStatusCode = USBTMC_STATUS_FAILED;
-#if (CFG_TUD_USBTMC_ENABLE_488)
-  uint8_t bTag;
-#endif
+  uint8_t tmc_status = USBTMC_STATUS_FAILED;
 
   if ((request->bmRequestType_bit.type == TUSB_REQ_TYPE_STANDARD) &&
       (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_ENDPOINT) &&
@@ -628,16 +676,50 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
     // the EP transfer buffer needs to be cleared and DTOG needs to be reset, even if
     // the EP is not halted. The only USBD API interface to do this is to stall and then un-stall the EP.
     if (ep_addr == usbtmc_state.ep_bulk_out) {
-      criticalEnter();
+      // USBD core has placed the EP in NAK state. A Bulk-IN reply in progress keeps its state, bulk-OUT is
+      // armed again once it completes, and so does a clear: its actions complete across a standard request
+      // (USBTMC 1.0 Table 17).
+      usbtmc_lock();
       usbd_edpt_stall(rhport, (uint8_t) ep_addr);
       usbd_edpt_clear_stall(rhport, (uint8_t) ep_addr);
-      usbtmc_state.state = STATE_NAK;// USBD core has placed EP in NAK state for us
-      criticalLeave();
+      usbtmcd_state_enum const state = usbtmc_state.state;
+      if ((state != STATE_TX_REQUESTED) && (state != STATE_TX_INITIATED) && (state != STATE_TX_SHORTED) &&
+          (state != STATE_ABORTING_BULK_IN) && (state != STATE_ABORTING_BULK_IN_SHORTED) &&
+          (state != STATE_CLEARING)) {
+        usbtmc_state.state = STATE_NAK;
+      }
+      usbtmc_unlock();
       tud_usbtmc_bulkOut_clearFeature_cb();
     } else if (ep_addr == usbtmc_state.ep_bulk_in) {
+      bool rearm = false;
+      usbtmc_lock();
       usbd_edpt_stall(rhport, (uint8_t) ep_addr);
       usbd_edpt_clear_stall(rhport, (uint8_t) ep_addr);
+      // The packet in flight is dropped without a completion: it was never sent
+      usbtmc_state.in_flight = 0;
+      switch (usbtmc_state.state) {
+        case STATE_TX_REQUESTED:
+        case STATE_TX_INITIATED:
+        case STATE_TX_SHORTED:
+          // The reply is gone, take commands again
+          usbtmc_state.state = STATE_NAK;
+          rearm = true;
+          break;
+        case STATE_ABORTING_BULK_IN:
+        case STATE_ABORTING_BULK_IN_SHORTED:
+          // The abort still ends with a short packet (USBTMC 1.0 Tables 17, 26)
+          usbtmc_state.state = STATE_ABORTING_BULK_IN_SHORTED;
+          (void) usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, 0u, false);
+          break;
+        default:
+          break;
+      }
+      usbtmc_unlock();
       tud_usbtmc_bulkIn_clearFeature_cb();
+      if (rearm) {
+        // bulk-OUT was left unarmed for the reply. Result ignored: false means the callback armed it already.
+        (void) tud_usbtmc_start_bus_read();
+      }
     } else if ((usbtmc_state.ep_int_in != 0) && (ep_addr == usbtmc_state.ep_int_in)) {
       // Clearing interrupt in EP
       usbd_edpt_stall(rhport, (uint8_t) ep_addr);
@@ -659,25 +741,27 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
     // USBTMC required requests
     case USBTMC_bREQUEST_INITIATE_ABORT_BULK_OUT: {
       usbtmc_initiate_abort_rsp_t rsp = {
-          .bTag = usbtmc_state.lastBulkOutTag,
+          .bTag = usbtmc_state.last_bulk_out_tag,
       };
       TU_VERIFY(request->bmRequestType == 0xA2);// in,class,interface
       TU_VERIFY(request->wLength == sizeof(rsp));
       TU_VERIFY(request->wIndex == usbtmc_state.ep_bulk_out);
 
-      // wValue is the requested bTag to abort
+      // wValue is the requested bTag to abort (USBTMC 1.0 Tables 18 and 20)
       if (usbtmc_state.state != STATE_RCV) {
         rsp.USBTMC_status = USBTMC_STATUS_FAILED;
-      } else if (usbtmc_state.lastBulkOutTag == (request->wValue & 0x7Fu)) {
+      } else if (usbtmc_state.last_bulk_out_tag != tu_u16_low(request->wValue)) {
         rsp.USBTMC_status = USBTMC_STATUS_TRANSFER_NOT_IN_PROGRESS;
       } else {
         rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
-        // Check if we've queued a short packet
-        criticalEnter();
+        usbtmc_lock();
         usbtmc_state.state = STATE_ABORTING_BULK_OUT;
-        criticalLeave();
-        TU_VERIFY(tud_usbtmc_initiate_abort_bulk_out_cb(&(rsp.USBTMC_status)));
         usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
+        usbtmc_unlock();
+        TU_VERIFY(tud_usbtmc_initiate_abort_bulk_out_cb(&(rsp.USBTMC_status)));
+        if (rsp.USBTMC_status == USBTMC_STATUS_SUCCESS) {
+          usbtmc_state.split = SPLIT_ABORT_BULK_OUT;
+        }
       }
       TU_VERIFY(tud_control_xfer(rhport, request, (void *) &rsp, sizeof(rsp)));
       return true;
@@ -685,39 +769,53 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
 
     case USBTMC_bREQUEST_CHECK_ABORT_BULK_OUT_STATUS: {
       usbtmc_check_abort_bulk_rsp_t rsp = {
-          .USBTMC_status = USBTMC_STATUS_SUCCESS,
-          .NBYTES_RXD_TXD = usbtmc_state.transfer_size_sent};
+          .USBTMC_status = USBTMC_STATUS_SPLIT_NOT_IN_PROGRESS};
       TU_VERIFY(request->bmRequestType == 0xA2);// in,class,EP
       TU_VERIFY(request->wLength == sizeof(rsp));
       TU_VERIFY(request->wIndex == usbtmc_state.ep_bulk_out);
-      TU_VERIFY(tud_usbtmc_check_abort_bulk_out_cb(&rsp));
+      // Bulk-OUT is Halted the moment the abort is accepted, so it is complete already (USBTMC 1.0 Table 23).
+      // Without that INITIATE the CHECK is unexpected (4.2.1.1 rule 6).
+      if (usbtmc_state.split == SPLIT_ABORT_BULK_OUT) {
+        usbtmc_state.split = SPLIT_NONE;
+        rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
+        rsp.NBYTES_RXD_TXD = usbtmc_state.transfer_size_sent;
+        TU_VERIFY(tud_usbtmc_check_abort_bulk_out_cb(&rsp));
+      }
       TU_VERIFY(tud_control_xfer(rhport, request, (void *) &rsp, sizeof(rsp)));
       return true;
     }
 
     case USBTMC_bREQUEST_INITIATE_ABORT_BULK_IN: {
       usbtmc_initiate_abort_rsp_t rsp = {
-          .bTag = usbtmc_state.lastBulkInTag,
+          .bTag = usbtmc_state.last_bulk_in_tag,
       };
       TU_VERIFY(request->bmRequestType == 0xA2);// in,class,interface
       TU_VERIFY(request->wLength == sizeof(rsp));
       TU_VERIFY(request->wIndex == usbtmc_state.ep_bulk_in);
-      // wValue is the requested bTag to abort
-      if ((usbtmc_state.state == STATE_TX_REQUESTED || usbtmc_state.state == STATE_TX_INITIATED) &&
-          usbtmc_state.lastBulkInTag == (request->wValue & 0x7Fu)) {
-        rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
+      // wValue is the requested bTag to abort (USBTMC 1.0 Tables 24 and 26). The transfer is in progress
+      // until its short packet has been sent. Decided under the lock, the application may be starting the reply.
+      usbtmc_lock();
+      usbtmcd_state_enum const old_state = usbtmc_state.state;
+      bool const in_progress = (old_state == STATE_TX_REQUESTED) || (old_state == STATE_TX_INITIATED) ||
+                              (old_state == STATE_TX_SHORTED);
+      bool const abort = in_progress && (usbtmc_state.last_bulk_in_tag == tu_u16_low(request->wValue));
+      if (abort) {
         usbtmc_state.transfer_size_remaining = 0u;
-        // Check if we've queued a short packet
-        criticalEnter();
-        usbtmc_state.state = ((usbtmc_state.transfer_size_sent % usbtmc_state.ep_bulk_in_wMaxPacketSize) == 0) ? STATE_ABORTING_BULK_IN : STATE_ABORTING_BULK_IN_SHORTED;
-        criticalLeave();
-        if (usbtmc_state.transfer_size_sent == 0) {
+        // TX_INITIATED always has a full packet in flight, the short packet follows it in usbtmcd_xfer_cb()
+        usbtmc_state.state = (old_state == STATE_TX_INITIATED) ? STATE_ABORTING_BULK_IN : STATE_ABORTING_BULK_IN_SHORTED;
+        if (old_state == STATE_TX_REQUESTED) {
           // Send short packet, nothing is in the buffer yet
-          TU_VERIFY(usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) 0u, false));
-          usbtmc_state.state = STATE_ABORTING_BULK_IN_SHORTED;
+          (void) usbd_edpt_xfer(rhport, usbtmc_state.ep_bulk_in, usbtmc_epbuf.epin, (uint16_t) 0u, false);
         }
+      }
+      usbtmc_unlock();
+      if (abort) {
+        rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
         TU_VERIFY(tud_usbtmc_initiate_abort_bulk_in_cb(&(rsp.USBTMC_status)));
-      } else if ((usbtmc_state.state == STATE_TX_REQUESTED || usbtmc_state.state == STATE_TX_INITIATED)) {// FIXME: Unsure how to check  if the OUT endpoint fifo is non-empty....
+        if (rsp.USBTMC_status == USBTMC_STATUS_SUCCESS) {
+          usbtmc_state.split = SPLIT_ABORT_BULK_IN;
+        }
+      } else if (in_progress) {// FIXME: Unsure how to check  if the OUT endpoint fifo is non-empty....
         rsp.USBTMC_status = USBTMC_STATUS_TRANSFER_NOT_IN_PROGRESS;
       } else {
         rsp.USBTMC_status = USBTMC_STATUS_FAILED;
@@ -729,30 +827,38 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
     case USBTMC_bREQUEST_CHECK_ABORT_BULK_IN_STATUS: {
       TU_VERIFY(request->bmRequestType == 0xA2);// in,class,EP
       TU_VERIFY(request->wLength == 8u);
+      TU_VERIFY(request->wIndex == usbtmc_state.ep_bulk_in);
 
-      usbtmc_check_abort_bulk_rsp_t rsp =
-          {
-              .USBTMC_status = USBTMC_STATUS_FAILED,
-              .bmAbortBulkIn =
-                  {
-                      .BulkInFifoBytes = (usbtmc_state.state != STATE_ABORTING_BULK_IN_ABORTED)},
-              .NBYTES_RXD_TXD = usbtmc_state.transfer_size_sent,
-          };
-      TU_VERIFY(tud_usbtmc_check_abort_bulk_in_cb(&rsp));
-      criticalEnter();
-      switch (usbtmc_state.state) {
-        case STATE_ABORTING_BULK_IN_ABORTED:
-          rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
-          usbtmc_state.state = STATE_IDLE;
-          break;
-        case STATE_ABORTING_BULK_IN:
-        case STATE_ABORTING_BULK_OUT:
-          rsp.USBTMC_status = USBTMC_STATUS_PENDING;
-          break;
-        default:
-          break;
+      // Status is decided before the application callback, which may re-arm bulk-OUT (USBTMC 1.0 Tables 28 and 29).
+      // Without that INITIATE the CHECK is unexpected (4.2.1.1 rule 6).
+      usbtmc_check_abort_bulk_rsp_t rsp = {
+          .USBTMC_status = USBTMC_STATUS_SPLIT_NOT_IN_PROGRESS,
+      };
+      if (usbtmc_state.split == SPLIT_ABORT_BULK_IN) {
+        rsp.USBTMC_status = USBTMC_STATUS_FAILED;
+        usbtmc_lock();
+        switch (usbtmc_state.state) {
+          case STATE_ABORTING_BULK_IN_ABORTED:
+            rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
+            rsp.NBYTES_RXD_TXD = usbtmc_state.transfer_size_sent;
+            // bulk-OUT is not armed, tud_usbtmc_start_bus_read() arms it from NAK
+            usbtmc_state.state = STATE_NAK;
+            break;
+          case STATE_ABORTING_BULK_IN:
+          case STATE_ABORTING_BULK_IN_SHORTED:
+            // The full or the short packet is still queued
+            rsp.USBTMC_status = USBTMC_STATUS_PENDING;
+            rsp.bmAbortBulkIn.BulkInFifoBytes = 1u;
+            break;
+          default:
+            break;
+        }
+        usbtmc_unlock();
+        if (rsp.USBTMC_status != USBTMC_STATUS_PENDING) {
+          usbtmc_state.split = SPLIT_NONE;
+        }
+        TU_VERIFY(tud_usbtmc_check_abort_bulk_in_cb(&rsp));
       }
-      criticalLeave();
       TU_VERIFY(tud_control_xfer(rhport, request, (void *) &rsp, sizeof(rsp)));
 
       return true;
@@ -760,38 +866,47 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
 
     case USBTMC_bREQUEST_INITIATE_CLEAR: {
       TU_VERIFY(request->bmRequestType == 0xA1);// in,class,interface
-      TU_VERIFY(request->wLength == sizeof(tmcStatusCode));
+      TU_VERIFY(request->wLength == sizeof(tmc_status));
       // After receiving an INITIATE_CLEAR request, the device must Halt the Bulk-OUT endpoint, queue the
       // control endpoint response shown in Table 31, and clear all input buffers and output buffers.
-      usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
-      usbtmc_state.transfer_size_remaining = 0;
-      criticalEnter();
-      usbtmc_state.state = STATE_CLEARING;
-      criticalLeave();
-      TU_VERIFY(tud_usbtmc_initiate_clear_cb(&tmcStatusCode));
-      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &tmcStatusCode, sizeof(tmcStatusCode)));
+      // Any other status than SUCCESS must not Halt Bulk-OUT (USBTMC 1.0 Table 32).
+      TU_VERIFY(tud_usbtmc_initiate_clear_cb(&tmc_status));
+      if (tmc_status == USBTMC_STATUS_SUCCESS) {
+        usbtmc_lock();
+        usbtmc_state.state = STATE_CLEARING;
+        usbtmc_state.transfer_size_remaining = 0;
+        usbd_edpt_stall(rhport, usbtmc_state.ep_bulk_out);
+        usbtmc_unlock();
+        usbtmc_state.split = SPLIT_CLEAR;
+      }
+      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &tmc_status, sizeof(tmc_status)));
       return true;
     }
 
     case USBTMC_bREQUEST_CHECK_CLEAR_STATUS: {
       TU_VERIFY(request->bmRequestType == 0xA1);// in,class,interface
-      usbtmc_get_clear_status_rsp_t clearStatusRsp = {0};
-      TU_VERIFY(request->wLength == sizeof(clearStatusRsp));
+      usbtmc_get_clear_status_rsp_t clear_rsp = {0};
+      TU_VERIFY(request->wLength == sizeof(clear_rsp));
 
-      if (usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in)) {
+      if (usbtmc_state.split != SPLIT_CLEAR) {
+        // No INITIATE_CLEAR to report on (USBTMC 1.0 4.2.1.1 rule 6)
+        clear_rsp.USBTMC_status = USBTMC_STATUS_SPLIT_NOT_IN_PROGRESS;
+      } else if (usbd_edpt_busy(rhport, usbtmc_state.ep_bulk_in)) {
         // Stuff stuck in TX buffer?
-        clearStatusRsp.bmClear.BulkInFifoBytes = 1;
-        clearStatusRsp.USBTMC_status = USBTMC_STATUS_PENDING;
+        clear_rsp.bmClear.BulkInFifoBytes = 1;
+        clear_rsp.USBTMC_status = USBTMC_STATUS_PENDING;
       } else {
         // Let app check if it's clear
-        TU_VERIFY(tud_usbtmc_check_clear_cb(&clearStatusRsp));
+        TU_VERIFY(tud_usbtmc_check_clear_cb(&clear_rsp));
+        if (clear_rsp.USBTMC_status != USBTMC_STATUS_PENDING) {
+          usbtmc_state.split = SPLIT_NONE;
+        }
+        if (clear_rsp.USBTMC_status == USBTMC_STATUS_SUCCESS) {
+          // bulk-OUT stays Halted until the host's CLEAR_FEATURE, whose callback arms it again
+          (void) change_state(STATE_CLEARING, STATE_NAK);
+        }
       }
-      if (clearStatusRsp.USBTMC_status == USBTMC_STATUS_SUCCESS) {
-        criticalEnter();
-        usbtmc_state.state = STATE_IDLE;
-        criticalLeave();
-      }
-      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &clearStatusRsp, sizeof(clearStatusRsp)));
+      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &clear_rsp, sizeof(clear_rsp)));
       return true;
     }
 
@@ -806,10 +921,10 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
     case USBTMC_bREQUEST_INDICATOR_PULSE:// Optional
     {
       TU_VERIFY(request->bmRequestType == 0xA1);// in,class,interface
-      TU_VERIFY(request->wLength == sizeof(tmcStatusCode));
+      TU_VERIFY(request->wLength == sizeof(tmc_status));
       TU_VERIFY(usbtmc_state.capabilities->bmIntfcCapabilities.supportsIndicatorPulse);
-      TU_VERIFY(tud_usbtmc_indicator_pulse_cb(request, &tmcStatusCode));
-      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &tmcStatusCode, sizeof(tmcStatusCode)));
+      TU_VERIFY(tud_usbtmc_indicator_pulse_cb(request, &tmc_status));
+      TU_VERIFY(tud_control_xfer(rhport, request, (void *) &tmc_status, sizeof(tmc_status)));
       return true;
     }
 #if (CFG_TUD_USBTMC_ENABLE_488)
@@ -820,28 +935,29 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
       TU_VERIFY(request->bmRequestType == 0xA1); // in,class,interface
       TU_VERIFY(request->wLength == sizeof(rsp));// in,class,interface
 
-      bTag = request->wValue & 0x7F;
-      TU_VERIFY(request->bmRequestType == 0xA1);
+      uint8_t const btag = (uint8_t) (request->wValue & 0x7Fu);
       TU_VERIFY((request->wValue & (~0x7F)) == 0u);// Other bits are required to be zero (USB488v1.0 Table 11)
-      TU_VERIFY(bTag >= 0x02 && bTag <= 127);
+      TU_VERIFY(btag >= 0x02);
       TU_VERIFY(request->wIndex == usbtmc_state.itf_id);
-      TU_VERIFY(request->wLength == 0x0003);
-      rsp.bTag = (uint8_t) bTag;
+      rsp.bTag = btag;
       if (usbtmc_state.ep_int_in != 0) {
         rsp.statusByte = 0x00;// Use interrupt endpoint, instead. Must be 0x00 (USB488v1.0 4.3.1.2)
-        if (usbd_edpt_busy(rhport, usbtmc_state.ep_int_in)) {
+        // Claim before asking for the status byte, so the byte returned is the byte queued (USB488v1.0 3.4.1)
+        if (!usbd_edpt_claim(rhport, usbtmc_state.ep_int_in)) {
           rsp.USBTMC_status = USB488_STATUS_INTERRUPT_IN_BUSY;
         } else {
           rsp.USBTMC_status = USBTMC_STATUS_SUCCESS;
-          usbtmc_read_stb_interrupt_488_t intMsg =
-              {
-                  .bNotify1 = {
-                      .one = 1,
-                      .bTag = bTag & 0x7Fu,
-                  },
-                  .StatusByte = tud_usbtmc_get_stb_cb(&(rsp.USBTMC_status))};
+          usbtmc_read_stb_interrupt_488_t *int_msg = (usbtmc_read_stb_interrupt_488_t *) usbtmc_epbuf.epnotif;
+          int_msg->bNotify1.one = 1;
+          int_msg->bNotify1.bTag = btag;
+          int_msg->StatusByte = tud_usbtmc_get_stb_cb(&(rsp.USBTMC_status));
           // Must be queued before control request response sent (USB488v1.0 4.3.1.2)
-          (void) tud_usbtmc_transmit_notification_data(&intMsg, sizeof(intMsg));
+          if (rsp.USBTMC_status != USBTMC_STATUS_SUCCESS) {
+            // Nothing to send when the application fails the request
+            usbd_edpt_release(rhport, usbtmc_state.ep_int_in);
+          } else if (!usbd_edpt_xfer(rhport, usbtmc_state.ep_int_in, usbtmc_epbuf.epnotif, (uint16_t) sizeof(*int_msg), false)) {
+            rsp.USBTMC_status = USB488_STATUS_INTERRUPT_IN_BUSY;
+          }
         }
       } else {
         rsp.statusByte = tud_usbtmc_get_stb_cb(&(rsp.USBTMC_status));
@@ -863,4 +979,4 @@ bool usbtmcd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request
   }
 }
 
-#endif /* CFG_TUD_TSMC */
+#endif /* CFG_TUD_USBTMC */
