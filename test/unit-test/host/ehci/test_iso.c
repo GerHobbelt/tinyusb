@@ -249,6 +249,37 @@ static void test_shared_pools(void) {
   }
 }
 
+// Several ISO endpoints on a native FS port share a small per-frame budget;
+// one endpoint alone may use the full packet size.
+static void test_native_fs_shared(void) {
+  reset(TUSB_SPEED_FULL);
+  assert(open_ep(0x01, TUSB_SPEED_FULL, 1023, 1));
+  assert(!open_ep(0x82, TUSB_SPEED_FULL, 64, 1)); // a second one with a large first
+  assert(iso_ep_find(1, 0x82) == NULL);
+
+  reset(TUSB_SPEED_FULL);
+  assert(open_ep(0x01, TUSB_SPEED_FULL, 220, 1));
+  assert(!open_ep(0x82, TUSB_SPEED_FULL, 221, 1)); // each packet at most 220 bytes
+  assert(open_ep(0x82, TUSB_SPEED_FULL, 220, 1));  // 440 bytes, IN and OUT together
+  assert(!open_ep(0x03, TUSB_SPEED_FULL, 1, 1));   // at most 440 bytes per frame
+  assert(open_ep(0x01, TUSB_SPEED_FULL, 220, 1));  // reopening is not a new endpoint
+
+  reset(TUSB_SPEED_FULL);
+  for (uint8_t i = 1; i <= 4; i++) {
+    assert(open_ep(i, TUSB_SPEED_FULL, 64, 1));
+  }
+
+  // Behind a HS hub the hub's TT and the split windows apply instead.
+  reset(TUSB_SPEED_HIGH);
+#if EHCI_ISO_FIXTURE_HUBS
+  buses[1].hub_addr = HUB_A;
+  buses[1].hub_port = 1;
+  buses[HUB_A].speed = TUSB_SPEED_HIGH;
+  assert(open_ep(0x01, TUSB_SPEED_FULL, 376, 1));
+  assert(open_ep(0x02, TUSB_SPEED_FULL, 376, 1));
+#endif
+}
+
 static void test_native_fs(void) {
   reset(TUSB_SPEED_FULL);
   assert(open_ep(0x81, TUSB_SPEED_FULL, 1023, 1));
@@ -569,6 +600,69 @@ static void test_qtd_retirement(void) {
   assert(events == 1 && event.xfer_complete.len == 3);
   qhd_xfer_complete_isr(qh);
   assert(events == 1);
+}
+
+// Closing a device or endpoint with a transfer in flight frees its qTD.
+static void test_close_frees_qtd(void) {
+  reset(TUSB_SPEED_HIGH);
+  ehci_qhd_t* async_head = list_get_async_head(0);
+  async_head->next.address = (uint32_t) (uintptr_t) async_head | (EHCI_QTYPE_QHD << 1);
+  buses[1].speed = TUSB_SPEED_HIGH;
+  tusb_desc_endpoint_t const intr_desc = {
+    .bLength = sizeof(intr_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x81, .bmAttributes = {.xfer = TUSB_XFER_INTERRUPT},
+    .wMaxPacketSize = 64, .bInterval = 4
+  };
+  tusb_desc_endpoint_t const bulk_desc = {
+    .bLength = sizeof(bulk_desc), .bDescriptorType = TUSB_DESC_ENDPOINT,
+    .bEndpointAddress = 0x02, .bmAttributes = {.xfer = TUSB_XFER_BULK},
+    .wMaxPacketSize = 512, .bInterval = 0
+  };
+
+  // More attach/detach cycles than there are qTDs.
+  for (size_t i = 0; i <= QTD_MAX; i++) {
+    assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_open(0, 1, &bulk_desc));
+    assert(hcd_edpt_xfer(0, 1, 0x81, buffer, 64) && hcd_edpt_xfer(0, 1, 0x02, buffer + 64, 512));
+    ehci_qtd_t* intr_qtd = edpt_find(1, 0x81).qhd->attached_qtd;
+    ehci_qtd_t* bulk_qtd = edpt_find(1, 0x02).qhd->attached_qtd;
+    regs.command_bm.async_adv_doorbell = 0;
+    hcd_device_close(0, 1);
+    assert(regs.command_bm.async_adv_doorbell);
+    assert(intr_qtd->used && bulk_qtd->used); // async waits for the async advance, periodic for a frame
+    async_advance_isr(0);
+    assert(intr_qtd->used && !bulk_qtd->used);
+    // Allocation reclaims the periodic qTD only once FRINDEX is past a whole frame.
+    regs.frame_index += 8;
+    assert(qtd_find_free() != NULL && intr_qtd->used);
+    regs.frame_index += 1;
+    assert(qtd_find_free() != NULL && !intr_qtd->used);
+  }
+
+  // Endpoint close of a bulk endpoint rings the doorbell to free its QH and qTD.
+  assert(hcd_edpt_open(0, 1, &bulk_desc) && hcd_edpt_xfer(0, 1, 0x02, buffer, 512));
+  ehci_qhd_t* qhd = edpt_find(1, 0x02).qhd;
+  ehci_qtd_t* qtd = qhd->attached_qtd;
+  regs.command_bm.async_adv_doorbell = 0;
+  assert(hcd_edpt_close(0, 1, 0x02));
+  assert(regs.command_bm.async_adv_doorbell && qhd->removing && qtd->used);
+  async_advance_isr(0);
+  assert(!qhd->used && !qtd->used);
+
+  // A closed interrupt endpoint outlives the async advance, and stays reserved
+  // while FRINDEX does not advance on a running controller; halted, it is freed.
+  assert(hcd_edpt_open(0, 1, &intr_desc) && hcd_edpt_xfer(0, 1, 0x81, buffer, 64));
+  qhd = edpt_find(1, 0x81).qhd;
+  qtd = qhd->attached_qtd;
+  assert(hcd_edpt_close(0, 1, 0x81));
+  assert(qhd->removing && edpt_find(1, 0x81).qhd == NULL);
+  async_advance_isr(0);
+  assert(qhd_find_free() != NULL && qtd_find_free() != NULL);
+  assert(qhd->used && qhd->removing && qtd->used);
+  regs.status_bm.hc_halted = 1;
+  assert(qhd_find_free() != NULL);
+  regs.status_bm.hc_halted = 0;
+  assert(!qhd->used && !qhd->removing && !qtd->used);
+  assert(events == 0);
 }
 
 #if EHCI_ISO_ENABLED
@@ -1146,10 +1240,12 @@ int main(void) {
   test_attach_debounce();
   test_endpoint_lookup();
   test_qtd_retirement();
+  test_close_frees_qtd();
 #if EHCI_ISO_ENABLED
   test_shared_pools();
   test_sparse_iso_pool();
   test_native_fs();
+  test_native_fs_shared();
 #if CFG_TUH_HUB
   test_split();
   test_split_audio();
