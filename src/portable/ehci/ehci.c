@@ -199,7 +199,6 @@ typedef struct {
 #if EHCI_ISO_ENABLED
   uint32_t iso_uframe;
   uint16_t iso_last_frindex;
-  uint8_t iso_saved_itc;
   uint8_t iso_frame_offset;
 #endif
 
@@ -568,6 +567,9 @@ bool ehci_init(uint8_t rhport, uint32_t capability_reg, uint32_t operatial_reg)
   regs->nxp_tt_control = 0;
 
   //------------- USB CMD Register -------------//
+  // Interrupt threshold 0: retire completions without waiting for the next
+  // 8-microframe boundary, so task context can resubmit in time (ISO).
+  regs->command_bm.int_threshold = 0;
   regs->command |= EHCI_USBCMD_RUN_STOP | EHCI_USBCMD_PERIOD_SCHEDULE_ENABLE | EHCI_USBCMD_ASYNC_SCHEDULE_ENABLE |
                    FRAMELIST_SIZE_USBCMD_VALUE;
 
@@ -943,14 +945,11 @@ static bool iso_ep_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t cons
   if (first_iso) {
     ehci_data.iso_last_frindex = (uint16_t) (ehci_data.regs->frame_index & 0x3fff);
     ehci_data.iso_uframe = ehci_data.iso_last_frindex;
-    ehci_data.iso_saved_itc = ehci_data.regs->command_bm.int_threshold;
     // Fixed for this root connection; refreshed when ISO is reopened.
     ehci_data.iso_frame_offset = ehci_data.regs->portsc_bm.nxp_port_speed == TUSB_SPEED_FULL ? 8 : 0;
   }
   ep->uframe = iso_now();
   ep->daddr = daddr;
-  // Retire each packet promptly so task context can submit the next interval.
-  ehci_data.regs->command_bm.int_threshold = 0;
 
   iso_td_t* td = ep->td;
   td->itd.next.terminate = 1;
@@ -1142,7 +1141,9 @@ static void iso_process(bool in_isr) {
     if (active) {
       // The service slot passed unvisited. Retire the TD once the controller
       // cannot be on it (it may be revisiting the entry a ring later); until
-      // then a later interrupt retries.
+      // then a later interrupt retries. Next to the rollover tick that later
+      // interrupt can be the revisit itself: an OUT then sends its stale
+      // packet a ring late, reported as failed below. Misses are rare (#4301).
       if (!iso_td_idle(ep)) {
         continue;
       }
@@ -1194,10 +1195,14 @@ static bool iso_stop(uint8_t rhport, iso_ep_t* ep, bool close) {
   if (ep->busy) {
     if (close) {
       // The buffer goes back unconditionally; stop periodic DMA only if the
-      // controller stays on the TD.
-      bool const stopped = !iso_td_wait_idle(ep) && ehci_disable_schedule(ehci_data.regs, true);
+      // controller stays on the TD. Restart the schedule even when the stop
+      // timed out, so other periodic endpoints keep running.
+      bool const on_td = !iso_td_wait_idle(ep);
+      if (on_td) {
+        (void) ehci_disable_schedule(ehci_data.regs, true);
+      }
       iso_td_unlink(ep);
-      if (stopped) {
+      if (on_td) {
         ehci_enable_schedule(ehci_data.regs, true);
       }
     } else {
@@ -1213,9 +1218,6 @@ static bool iso_stop(uint8_t rhport, iso_ep_t* ep, bool close) {
   if (done) {
     if (close) {
       iso_ep_free(ep);
-      if (iso_ep_next(0) == QTD_MAX) {
-        ehci_data.regs->command_bm.int_threshold = ehci_data.iso_saved_itc;
-      }
     } else {
       // Keep the cancelled slot: the next submission advances from it in phase.
       ep->busy = false;
@@ -1401,9 +1403,8 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
     regs->status = usb_int;
   }
 #if EHCI_ISO_ENABLED
-  // Completions drive ISO. Frame-list rollover arms TDs beyond the current
-  // ring, retires slots that passed unvisited and samples FRINDEX well within
-  // its 14-bit wrap.
+  // Completions drive ISO. Frame-list rollover retires slots that passed
+  // unvisited and samples FRINDEX well within its 14-bit wrap.
   uint32_t const iso_tick = EHCI_INT_MASK_FRAMELIST_ROLLOVER;
   if ((usb_int || (int_status & regs->inten & iso_tick)) && iso_ep_next(0) != QTD_MAX) {
     iso_process(in_isr);
