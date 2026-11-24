@@ -50,10 +50,17 @@ typedef struct {
   uint8_t*  ep_buf;
 } midih2_tx_t;
 
-// A setting 1 endpoint that setting 0 does not provide as is
+// How setting 1 provides the endpoint of one direction
+enum {
+  MIDIH2_ALT1_EP_NONE = 0, // setting 1 has none: setting 0's is closed once the device has switched
+  MIDIH2_ALT1_EP_SHARED,   // setting 0's endpoint as is
+  MIDIH2_ALT1_EP_OWN,      // at another address: opened while parsing, used once the device has switched
+  MIDIH2_ALT1_EP_REOPEN,   // at setting 0's address but differing: setting 0's is closed before the switch
+};
+
 typedef struct {
-  tusb_desc_endpoint_t desc; // bEndpointAddress 0: setting 0's endpoint is used
-  bool reopen;               // same address as setting 0's endpoint: close that one first
+  tusb_desc_endpoint_t desc; // setting 1's descriptor, for OWN and REOPEN
+  uint8_t kind;              // MIDIH2_ALT1_EP_*
 } midih2_alt1_ep_t;
 
 typedef struct {
@@ -69,7 +76,9 @@ typedef struct {
   uint8_t rx_cable_count_alt1;
   uint8_t tx_cable_count_alt1;
 
-  midih2_alt1_ep_t alt1_ep[2]; // indexed by tusb_dir_t
+  tusb_desc_endpoint_t alt0_ep[2]; // setting 0's opened endpoints, indexed by tusb_dir_t (address 0: none)
+  midih2_alt1_ep_t     alt1_ep[2]; // indexed by tusb_dir_t
+  bool alt0_lost;                  // a setting 0 endpoint could not be restored: configured, not mounted
 
   bool mounted;
 
@@ -240,6 +249,8 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
         TU_VERIFY(p_ep->bmAttributes.xfer == TUSB_XFER_BULK || tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX,
                   NULL);
         TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep), NULL);
+        // kept as opened, after tuh_edpt_open() which can rewrite a bulk size, to restore it (midih2_alt0_reopen)
+        p_midi->alt0_ep[tu_edpt_dir(p_ep->bEndpointAddress)] = *p_ep;
         if (tu_edpt_dir(p_ep->bEndpointAddress) == TUSB_DIR_IN) {
           tu_edpt_stream_open(&p_midi->ep_stream.rx, p_midi->daddr, p_ep, tu_edpt_packet_size(p_ep));
           tu_edpt_stream_clear(&p_midi->ep_stream.rx);
@@ -275,74 +286,187 @@ static const uint8_t* midih2_parse_descriptors_alt0(midih2_interface_t *p_midi,
   return p_desc;
 }
 
-// Record a setting 1 endpoint (USB-MIDI 2.0 5.3: Bulk or Interrupt). One at setting 0's address
-// with setting 0's bulk size reuses that endpoint. One at another address is opened now. One at
-// the same address that differs is reopened once the device has switched (midih2_alt1_open_ep).
+// Settle while parsing what tuh_edpt_open() would rewrite or refuse in an endpoint opened only when
+// setting 0's is swapped out (MIDIH2_ALT1_EP_REOPEN), so a descriptor it cannot use keeps setting 0
+static bool midih2_alt1_reopen_desc_fit(uint8_t daddr, tusb_desc_endpoint_t *desc) {
+  const tusb_speed_t speed = tuh_speed_get(daddr);
+  // tuh_edpt_open()'s rewrite of a bulk size some full-speed devices report as 512
+  if (desc->bmAttributes.xfer == TUSB_XFER_BULK && tu_edpt_packet_size(desc) > 64 && speed == TUSB_SPEED_FULL) {
+    desc->wMaxPacketSize = tu_htole16(64);
+  }
+  return tu_edpt_packet_size(desc) <= TUH_EPSIZE_BULK_MAX && tu_edpt_validate(desc, speed);
+}
+
+// Record a setting 1 endpoint (USB-MIDI 2.0 5.3: Bulk or Interrupt). One identical to setting 0's
+// reuses that endpoint. One at another address is opened now, so that a host which cannot open it
+// stays on setting 0. One at setting 0's address that differs is checked now and swapped in for
+// setting 0's before SET_INTERFACE (midih2_alt1_swap_in).
 static bool midih2_parse_alt1_endpoint(midih2_interface_t *p_midi, const tusb_desc_endpoint_t *p_ep) {
-  const uint8_t          ep_addr = p_ep->bEndpointAddress;
-  const tusb_dir_t       dir     = tu_edpt_dir(ep_addr);
-  const tusb_xfer_type_t type    = (tusb_xfer_type_t) p_ep->bmAttributes.xfer;
-  midih2_alt1_ep_t      *alt1_ep = &p_midi->alt1_ep[dir];
+  const uint8_t               ep_addr = p_ep->bEndpointAddress;
+  const tusb_dir_t            dir     = tu_edpt_dir(ep_addr);
+  const tusb_xfer_type_t      type    = (tusb_xfer_type_t) p_ep->bmAttributes.xfer;
+  const tusb_desc_endpoint_t *alt0_ep = &p_midi->alt0_ep[dir];
+  midih2_alt1_ep_t           *alt1_ep = &p_midi->alt1_ep[dir];
 
   TU_VERIFY(type == TUSB_XFER_BULK || type == TUSB_XFER_INTERRUPT);
-  if (alt1_ep->desc.bEndpointAddress != 0) {
+  if (alt1_ep->kind != MIDIH2_ALT1_EP_NONE) {
     return true; // one endpoint per direction, ignore any other
   }
 
-  const bool     in       = (dir == TUSB_DIR_IN);
-  const uint8_t  alt0_ep  = in ? p_midi->ep_stream.rx.ep_addr : p_midi->ep_stream.tx.ep_addr;
-  const uint16_t alt0_mps = in ? p_midi->ep_stream.rx.mps : p_midi->ep_stream.tx.mps;
-
-  if (ep_addr == alt0_ep) {
-    if (type == TUSB_XFER_BULK && tu_edpt_packet_size(p_ep) == alt0_mps) {
-      return true; // shared with setting 0
-    }
-    // a bulk size is bounded after the reopen, which can rewrite it
-    TU_VERIFY(type == TUSB_XFER_BULK || tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX);
-    alt1_ep->reopen = true;
-  } else {
-    TU_ASSERT(tuh_edpt_open(p_midi->daddr, p_ep));
-    // after tuh_edpt_open(), which can rewrite a bulk size: the transfer length follows it into _midi2_epbuf
-    TU_VERIFY(tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX);
-    alt1_ep->reopen = false;
+  if (ep_addr == alt0_ep->bEndpointAddress && type == alt0_ep->bmAttributes.xfer &&
+      tu_edpt_packet_size(p_ep) == tu_edpt_packet_size(alt0_ep) &&
+      (type == TUSB_XFER_BULK || p_ep->bInterval == alt0_ep->bInterval)) {
+    alt1_ep->kind = MIDIH2_ALT1_EP_SHARED;
+    return true;
   }
 
+  // a bulk size is bounded after the open, which can rewrite it
+  TU_VERIFY(type == TUSB_XFER_BULK || tu_edpt_packet_size(p_ep) <= TUH_EPSIZE_BULK_MAX);
   alt1_ep->desc = *p_ep;
+
+  if (ep_addr == alt0_ep->bEndpointAddress) {
+    TU_VERIFY(midih2_alt1_reopen_desc_fit(p_midi->daddr, &alt1_ep->desc));
+    alt1_ep->kind = MIDIH2_ALT1_EP_REOPEN;
+  } else {
+    TU_ASSERT(tuh_edpt_open(p_midi->daddr, &alt1_ep->desc));
+    // after tuh_edpt_open(), which can rewrite a bulk size: the transfer length follows it into _midi2_epbuf
+    if (tu_edpt_packet_size(&alt1_ep->desc) > TUH_EPSIZE_BULK_MAX) {
+      (void) tuh_edpt_close(p_midi->daddr, ep_addr);
+      return false;
+    }
+    alt1_ep->kind = MIDIH2_ALT1_EP_OWN;
+  }
+
   return true;
 }
 
-// Point the streams at setting 1's own endpoints once the device has switched to it. Nothing is
-// armed yet: RX starts on mount.
-static void midih2_alt1_open_ep(midih2_interface_t *p_midi) {
+// Setting 1 is not used: close the endpoints opened for it while parsing and forget it
+static void midih2_alt1_discard(midih2_interface_t *p_midi) {
   for (uint8_t dir = 0; dir < 2; dir++) {
-    midih2_alt1_ep_t     *alt1_ep = &p_midi->alt1_ep[dir];
-    tusb_desc_endpoint_t *desc    = &alt1_ep->desc;
-    const uint8_t         ep_addr = desc->bEndpointAddress;
-    if (ep_addr == 0) {
+    const midih2_alt1_ep_t *alt1_ep = &p_midi->alt1_ep[dir];
+    if (alt1_ep->kind == MIDIH2_ALT1_EP_OWN) {
+      (void) tuh_edpt_close(p_midi->daddr, alt1_ep->desc.bEndpointAddress);
+    }
+  }
+  tu_memclr(p_midi->alt1_ep, sizeof(p_midi->alt1_ep));
+}
+
+// Reopen setting 0's endpoint of the directions in dir_mask, swapped out for setting 1's
+// (midih2_alt1_swap_in). A direction that cannot be reopened (an HCD that frees a closed endpoint
+// only later, e.g. EHCI, with no other free) is left without a stream, and the interface is then
+// configured without being mounted (midih2_set_config_complete).
+static void midih2_alt0_reopen(midih2_interface_t *p_midi, uint8_t dir_mask) {
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    if ((dir_mask & TU_BIT(dir)) == 0 || tuh_edpt_open(p_midi->daddr, &p_midi->alt0_ep[dir])) {
       continue;
     }
+    TU_LOG_DRV("  MIDI2 cannot reopen EP %02X for alt 0\r\n", p_midi->alt0_ep[dir].bEndpointAddress);
+    p_midi->alt0_lost = true;
+    if (dir == TUSB_DIR_IN) {
+      tu_edpt_stream_close(&p_midi->ep_stream.rx);
+    } else {
+      p_midi->ep_stream.tx.ep_addr = 0;
+    }
+  }
+}
 
-    bool usable = true;
-    if (alt1_ep->reopen) {
-      if (!tuh_edpt_close(p_midi->daddr, ep_addr)) {
-        // HCD without endpoint close: keep setting 0's endpoint
-        TU_LOG_DRV("  MIDI2 cannot reopen EP %02X for alt 1\r\n", ep_addr);
+// The directions whose setting 0 endpoint setting 1 reopens at the same address
+static uint8_t midih2_alt1_reopen_mask(const midih2_interface_t *p_midi) {
+  uint8_t mask = 0;
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    if (p_midi->alt1_ep[dir].kind == MIDIH2_ALT1_EP_REOPEN) {
+      mask |= (uint8_t) TU_BIT(dir);
+    }
+  }
+  return mask;
+}
+
+// Close setting 1's endpoints of the directions in dir_mask, swapped in at setting 0's addresses
+static void midih2_alt1_swap_close(midih2_interface_t *p_midi, uint8_t dir_mask) {
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    if (dir_mask & TU_BIT(dir)) {
+      (void) tuh_edpt_close(p_midi->daddr, p_midi->alt1_ep[dir].desc.bEndpointAddress);
+    }
+  }
+}
+
+// Before SET_INTERFACE(1), as Linux's usb_set_interface() takes the new setting's endpoint resources
+// before its request: swap setting 1's endpoints at setting 0's addresses in for setting 0's. When the
+// HCD cannot close or open one, the swap is undone and false is returned, so the device stays on
+// setting 0 and no request is sent. Nothing is armed yet, and no transfer runs until the switch.
+static bool midih2_alt1_swap_in(midih2_interface_t *p_midi) {
+  uint8_t swapped = 0;
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    if (p_midi->alt1_ep[dir].kind != MIDIH2_ALT1_EP_REOPEN) {
+      continue;
+    }
+    const uint8_t ep_addr = p_midi->alt0_ep[dir].bEndpointAddress;
+    if (!tuh_edpt_close(p_midi->daddr, ep_addr)) {
+      TU_LOG_DRV("  MIDI2 cannot close EP %02X to swap in alt 1's\r\n", ep_addr);
+    } else if (!tuh_edpt_open(p_midi->daddr, &p_midi->alt1_ep[dir].desc)) {
+      TU_LOG_DRV("  MIDI2 cannot open EP %02X for alt 1\r\n", ep_addr);
+      midih2_alt0_reopen(p_midi, (uint8_t) TU_BIT(dir));
+    } else {
+      swapped |= (uint8_t) TU_BIT(dir);
+      continue;
+    }
+    midih2_alt1_swap_close(p_midi, swapped);
+    midih2_alt0_reopen(p_midi, swapped);
+    return false;
+  }
+  return true;
+}
+
+// The device stays on setting 0 after midih2_alt1_swap_in() succeeded: undo the swap
+static void midih2_alt1_abandon(midih2_interface_t *p_midi) {
+  const uint8_t swapped = midih2_alt1_reopen_mask(p_midi);
+  midih2_alt1_swap_close(p_midi, swapped);
+  midih2_alt0_reopen(p_midi, swapped);
+  midih2_alt1_discard(p_midi);
+  p_midi->alt_setting_current = 0;
+}
+
+// Point the streams at setting 1's endpoints once the device has switched to it, and close setting
+// 0's that setting 1 does not share. Nothing is armed yet: RX starts on mount.
+static void midih2_alt1_use(midih2_interface_t *p_midi) {
+  for (uint8_t dir = 0; dir < 2; dir++) {
+    const midih2_alt1_ep_t     *alt1_ep = &p_midi->alt1_ep[dir];
+    const tusb_desc_endpoint_t *desc    = &alt1_ep->desc;
+    const uint8_t               alt0_ep = p_midi->alt0_ep[dir].bEndpointAddress;
+    bool                        usable  = false;
+
+    switch (alt1_ep->kind) {
+      case MIDIH2_ALT1_EP_SHARED:
         continue;
-      }
-      usable = tuh_edpt_open(p_midi->daddr, desc) && (tu_edpt_packet_size(desc) <= TUH_EPSIZE_BULK_MAX);
+
+      case MIDIH2_ALT1_EP_OWN:
+      case MIDIH2_ALT1_EP_REOPEN: // swapped in for setting 0's before the switch
+        usable = true;
+        break;
+
+      default:
+        break; // none in setting 1
     }
 
-    const uint16_t mps = tu_edpt_packet_size(desc);
+    // setting 0's endpoint is not part of setting 1
+    if (alt0_ep != 0 && alt1_ep->kind != MIDIH2_ALT1_EP_REOPEN) {
+      (void) tuh_edpt_close(p_midi->daddr, alt0_ep);
+    }
+
     if (dir == TUSB_DIR_IN) {
-      tu_edpt_stream_open(&p_midi->ep_stream.rx, p_midi->daddr, desc, mps);
+      tu_edpt_stream_close(&p_midi->ep_stream.rx);
       tu_edpt_stream_clear(&p_midi->ep_stream.rx);
-      if (!usable) {
-        tu_edpt_stream_close(&p_midi->ep_stream.rx);
+      if (usable) {
+        tu_edpt_stream_open(&p_midi->ep_stream.rx, p_midi->daddr, desc, tu_edpt_packet_size(desc));
       }
     } else {
-      p_midi->ep_stream.tx.ep_addr = usable ? ep_addr : 0;
-      p_midi->ep_stream.tx.mps     = mps;
+      p_midi->ep_stream.tx.ep_addr = usable ? desc->bEndpointAddress : 0;
+      p_midi->ep_stream.tx.mps     = usable ? tu_edpt_packet_size(desc) : 0;
       tu_fifo_clear(&p_midi->ep_stream.tx.ff);
+    }
+
+    if (!usable) {
+      TU_LOG_DRV("  MIDI2 alt 1 has no usable %s endpoint\r\n", dir == TUSB_DIR_IN ? "IN" : "OUT");
     }
   }
 }
@@ -407,6 +531,10 @@ static const uint8_t* midih2_parse_descriptors_alt1(midih2_interface_t *p_midi,
       p_desc = tu_desc_next(p_desc);
     }
   }
+
+  // As Linux's USB-MIDI 2.0 driver: a setting 1 without endpoints is not used
+  TU_VERIFY(p_midi->alt1_ep[TUSB_DIR_OUT].kind != MIDIH2_ALT1_EP_NONE ||
+            p_midi->alt1_ep[TUSB_DIR_IN].kind != MIDIH2_ALT1_EP_NONE, NULL);
 
   p_midi->rx_cable_count_alt1 = rx_cable_count;
   p_midi->tx_cable_count_alt1 = tx_cable_count;
@@ -473,15 +601,17 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
     TU_VERIFY(tu_desc_type(p_desc) == TUSB_DESC_CS_INTERFACE, 0);
     p_desc = tu_desc_next(p_desc);
     desc_itf = (const tusb_desc_interface_t *) p_desc;
-    // Skip until we find MIDI Streaming interface
+    // Skip until we find MIDI Streaming interface. A short interface descriptor ends the walk before
+    // its class fields are read, and is rejected below.
     while (tu_desc_in_bounds(p_desc, desc_end) &&
            (desc_itf->bDescriptorType != TUSB_DESC_INTERFACE ||
-            (desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
+            (tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t) &&
+             desc_itf->bInterfaceClass == TUSB_CLASS_AUDIO &&
              desc_itf->bInterfaceSubClass != AUDIO_SUBCLASS_MIDI_STREAMING))) {
       p_desc = tu_desc_next(p_desc);
       desc_itf = (const tusb_desc_interface_t *) p_desc;
     }
-    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end), 0);
+    TU_VERIFY(tu_desc_in_bounds(p_desc, desc_end) && tu_desc_len(p_desc) >= sizeof(tusb_desc_interface_t), 0);
     TU_VERIFY(TUSB_CLASS_AUDIO == desc_itf->bInterfaceClass, 0);
   }
 
@@ -523,7 +653,7 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
       p_midi->bcdMSC_lo = 0;
       p_midi->rx_cable_count_alt1 = 0;
       p_midi->tx_cable_count_alt1 = 0;
-      tu_memclr(p_midi->alt1_ep, sizeof(p_midi->alt1_ep));
+      midih2_alt1_discard(p_midi);
     }
   }
 
@@ -534,6 +664,15 @@ uint16_t midih2_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_interface
 
 static void midih2_set_config_complete(midih2_interface_t *p_midi, uint8_t idx) {
   uint8_t dev_addr = p_midi->daddr;
+
+  if (p_midi->alt0_lost) {
+    // a direction has no endpoint after setting 1 was given up: the interface is not reported mounted,
+    // and the device's configuration goes on
+    TU_LOG_DRV("MIDI2 addr = %u itf %u not mounted: alt 0 endpoints not restored\r\n",
+               dev_addr, p_midi->bInterfaceNumber);
+    usbh_driver_set_config_complete(dev_addr, p_midi->bInterfaceNumber);
+    return;
+  }
 
   // Invoke descriptor_cb
   tuh_midi2_descriptor_cb_t desc_cb = {
@@ -570,35 +709,32 @@ static void midih2_set_config_complete(midih2_interface_t *p_midi, uint8_t idx) 
   usbh_driver_set_config_complete(dev_addr, p_midi->bInterfaceNumber);
 }
 
-static void midih2_set_interface_cb(tuh_xfer_t *xfer) {
-  uint8_t const dev_addr = xfer->daddr;
-  uint8_t const itf_num = (uint8_t) tu_le16toh(xfer->setup->wIndex);
-
-  // Find our interface
+static uint8_t midih2_find_idx_by_itf(uint8_t daddr, uint8_t itf_num) {
   for (uint8_t idx = 0; idx < CFG_TUH_MIDI2; idx++) {
-    if (_midi2_host[idx].daddr == dev_addr && _midi2_host[idx].bInterfaceNumber == itf_num) {
-      if (xfer->result == XFER_RESULT_SUCCESS) {
-        midih2_alt1_open_ep(&_midi2_host[idx]);
-        midih2_set_config_complete(&_midi2_host[idx], idx);
-      } else {
-        // SET_INTERFACE failed, fall back to alt 0
-        TU_LOG_DRV("MIDI2 SET_INTERFACE failed, falling back to alt 0\r\n");
-        _midi2_host[idx].alt_setting_current = 0;
-        midih2_set_config_complete(&_midi2_host[idx], idx);
-      }
-      return;
+    if (_midi2_host[idx].daddr == daddr && _midi2_host[idx].bInterfaceNumber == itf_num) {
+      return idx;
     }
   }
+  return TUSB_INDEX_INVALID_8;
+}
+
+static void midih2_set_interface_cb(tuh_xfer_t *xfer) {
+  uint8_t const idx = midih2_find_idx_by_itf(xfer->daddr, (uint8_t) tu_le16toh(xfer->setup->wIndex));
+  TU_VERIFY(idx < CFG_TUH_MIDI2, );
+  midih2_interface_t *p_midi = &_midi2_host[idx];
+
+  if (xfer->result == XFER_RESULT_SUCCESS) {
+    midih2_alt1_use(p_midi);
+  } else {
+    // SET_INTERFACE failed, fall back to alt 0
+    TU_LOG_DRV("MIDI2 SET_INTERFACE failed, falling back to alt 0\r\n");
+    midih2_alt1_abandon(p_midi);
+  }
+  midih2_set_config_complete(p_midi, idx);
 }
 
 bool midih2_set_config(uint8_t dev_addr, uint8_t itf_num) {
-  uint8_t idx = 0;
-  for (idx = 0; idx < CFG_TUH_MIDI2; idx++) {
-    if (_midi2_host[idx].daddr == dev_addr && _midi2_host[idx].bInterfaceNumber == itf_num) {
-      break;
-    }
-  }
-
+  uint8_t const idx = midih2_find_idx_by_itf(dev_addr, itf_num);
   if (idx >= CFG_TUH_MIDI2) {
     // Not our interface (e.g. Audio Control) - pass through to next
     usbh_driver_set_config_complete(dev_addr, itf_num);
@@ -612,13 +748,23 @@ bool midih2_set_config(uint8_t dev_addr, uint8_t itf_num) {
 
   // If MIDI 2.0 detected, issue SET_INTERFACE to activate Alt Setting 1
   if (p_midi->alt_setting_current == 1) {
-    TU_LOG_DRV("MIDI2 requesting SET_INTERFACE alt 1 for itf %u\r\n", itf_num);
-    if (tuh_interface_set(dev_addr, itf_num, 1, midih2_set_interface_cb, 0)) {
-      return true;
+    if (!midih2_alt1_swap_in(p_midi)) {
+      // setting 0's endpoints are as parsed again
+      TU_LOG_DRV("MIDI2 alt 1 endpoints cannot be swapped in, staying on alt 0\r\n");
+      midih2_alt1_discard(p_midi);
+      p_midi->alt_setting_current = 0;
+    } else {
+      TU_LOG_DRV("MIDI2 requesting SET_INTERFACE alt 1 for itf %u\r\n", itf_num);
+      if (tuh_interface_set(dev_addr, itf_num, 1, midih2_set_interface_cb, 0)) {
+        return true;
+      }
+      // not submitted, so no callback continues the configuration: stay on alt 0
+      TU_LOG_DRV("MIDI2 SET_INTERFACE not submitted, falling back to alt 0\r\n");
+      midih2_alt1_abandon(p_midi);
     }
-    // not submitted, so no callback continues the configuration: stay on alt 0
-    TU_LOG_DRV("MIDI2 SET_INTERFACE not submitted, falling back to alt 0\r\n");
-    p_midi->alt_setting_current = 0;
+  } else {
+    // a parsed setting 1 that is not selected (not USB-MIDI 2.0) keeps no endpoint open
+    midih2_alt1_discard(p_midi);
   }
 
   // Alt 0 (MIDI 1.0) needs no request, complete immediately
