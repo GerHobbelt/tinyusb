@@ -76,7 +76,8 @@ enum {
   TUH_CFGID_RPI_PIO_USB_CONFIGURATION = 100, // cfg_param: pio_usb_configuration_t
   TUH_CFGID_MAX3421 = 200,
   TUH_CFGID_FSDEV = 300,
-  TUH_CFGID_DWC2 = 400
+  TUH_CFGID_DWC2 = 400,
+  TUH_CFGID_WCH_USBFS = 500
 };
 
 typedef struct {
@@ -96,11 +97,16 @@ typedef struct {
                    // is not unlimited, so a caller setting only use_hs_phy keeps the pacing.
 } tuh_configure_dwc2_t;
 
+typedef struct {
+  uint8_t max_nak; // max NAK per control/bulk endpoint per frame to save CPU usage (0=unlimited)
+} tuh_configure_wch_usbfs_t;
+
 typedef union {
   // For TUH_CFGID_RPI_PIO_USB_CONFIGURATION use pio_usb_configuration_t
   tuh_configure_max3421_t max3421;
   tuh_configure_fsdev_t fsdev;
   tuh_configure_dwc2_t dwc2;
+  tuh_configure_wch_usbfs_t wch_usbfs;
 } tuh_configure_param_t;
 
 //--------------------------------------------------------------------+
@@ -278,9 +284,10 @@ bool tuh_edpt_open(uint8_t daddr, tusb_desc_endpoint_t const * desc_ep);
 // Close a non-control endpoint, it will abort any pending transfer
 bool tuh_edpt_close(uint8_t daddr, uint8_t ep_addr);
 
-// Abort a queued transfer. Note: it can only abort transfer that has not been started
-// Return true if a queued transfer is aborted, false if there is no transfer to abort. A transfer that has completed
-// but whose completion is not processed yet is not aborted: it still completes, and the endpoint stays busy until then.
+// Abort a queued transfer. Return false if there is no transfer to abort or the HCD cannot abort it: the transfer may
+// still be active, so do not reuse its buffer until it completes (a non-control endpoint stays busy until then).
+// True does not guarantee the transfer has stopped: one that finished just before the abort may still be reported.
+// Aborting an ongoing control transfer always completes it with XFER_RESULT_ABORTED, even if the HCD could not stop it.
 bool tuh_edpt_abort_xfer(uint8_t daddr, uint8_t ep_addr);
 
 // Set Address (control transfer)
