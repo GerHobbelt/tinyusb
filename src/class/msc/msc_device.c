@@ -118,7 +118,7 @@ TU_ATTR_ALWAYS_INLINE static inline bool prepare_cbw(mscd_interface_t* p_msc) {
 // default sense NOT READY, MEDIUM NOT PRESENT, unless the callback already set one
 TU_ATTR_ALWAYS_INLINE static inline void set_sense_medium_not_present(uint8_t lun) {
   if (_mscd_itf.sense_key == 0) {
-    (void) tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
+    (void) tud_msc_set_sense(lun, SCSI_SENSE_NOT_READY, SCSI_ASC_MEDIUM_NOT_PRESENT, SCSI_ASCQ_MEDIUM_NOT_PRESENT);
   }
 }
 
@@ -524,6 +524,8 @@ bool mscd_control_xfer_cb(uint8_t rhport, uint8_t stage, tusb_control_request_t 
     case MSC_REQ_GET_MAX_LUN: {
       TU_LOG_DRV("  MSC Get Max Lun\r\n");
       TU_VERIFY(request->wValue == 0 && request->wLength == 1);
+      // device-to-host (BOT 3.2): an OUT data stage would write host data into maxlun after this returns
+      TU_VERIFY(request->bmRequestType_bit.direction == TUSB_DIR_IN);
 
       uint8_t maxlun = tud_msc_get_maxlun_cb();
       TU_VERIFY(maxlun != 0);

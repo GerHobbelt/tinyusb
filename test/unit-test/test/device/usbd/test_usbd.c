@@ -497,7 +497,7 @@ void test_usbd_xfer_complete_dropped_by_full_queue_recovers(void)
     .wMaxPacketSize   = 64,
     .bInterval        = 0
   };
-  static uint8_t xfer_buf[64];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) static uint8_t xfer_buf[64];
 
   dcd_edpt_open_ExpectAndReturn(rhport, &desc_ep, true);
   TEST_ASSERT_TRUE(usbd_edpt_open(rhport, &desc_ep));
@@ -571,7 +571,7 @@ tusb_control_request_t const req_set_configuration = {
   .wLength       = 0
 };
 
-static uint8_t msc_out_buf[64];
+TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) static uint8_t msc_out_buf[64]; // usbd_edpt_xfer() checks the alignment
 
 // Bind the bulk endpoints to the (mocked) MSC driver
 static void msc_configured(void) {
@@ -616,8 +616,10 @@ void test_usbd_get_interface_default_answers_zero(void) {
   tud_task();
 }
 
-// GET_INTERFACE is device-to-host: an OUT one is a Request Error. Its data stage must not be armed: the core's
-// answer lives in a stack local the data would be written into after the handler returned.
+// GET_INTERFACE is device-to-host: an OUT one is a Request Error. Its data stage must not be armed, by the core or by a
+// class driver: the core's answer lives in a stack local, a driver's in its alternate setting (NCM's itf_data_alt), and
+// the host data would be written into either. So the core stalls it before the class driver sees it: no
+// mscd_control_xfer_cb() expectation is set, and CMock fails the test if it is called.
 void test_usbd_get_interface_out_is_stalled(void) {
   static const tusb_control_request_t req = {
     .bmRequestType = 0x01, .bRequest = TUSB_REQ_GET_INTERFACE, .wValue = 0, .wIndex = 0, .wLength = 1
@@ -625,7 +627,6 @@ void test_usbd_get_interface_out_is_stalled(void) {
   msc_configured();
 
   dcd_event_setup_received(rhport, (const uint8_t*) &req, false);
-  mscd_control_xfer_cb_IgnoreAndReturn(false);
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_OUT);
   dcd_edpt_stall_Expect(rhport, EDPT_CTRL_IN);
   tud_task();
@@ -694,11 +695,22 @@ void test_usbd_edpt_abort_releases_busy_endpoint(void) {
 void test_usbd_xfer_unaligned_buffer_refused(void) {
   TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) static uint8_t xfer_buf[2 * TUP_DCD_MEM_ALIGN];
 
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, 0x87));
   TEST_ASSERT_FALSE(usbd_edpt_xfer(rhport, 0x87, xfer_buf + 1, 8, false));
   TEST_ASSERT_FALSE(usbd_edpt_busy(rhport, 0x87));
+  TEST_ASSERT_TRUE(usbd_edpt_claim(rhport, 0x87)); // the refused transfer ended the claim
 
   dcd_edpt_xfer_ExpectAndReturn(rhport, 0x87, xfer_buf, 8, false, true);
   TEST_ASSERT_TRUE(usbd_edpt_xfer(rhport, 0x87, xfer_buf, 8, false));
+}
+
+// A zero-length packet moves no data: its buffer is not checked. EP 0x86, as the test above leaves 0x87 busy and
+// usbd is initialized once for all tests.
+void test_usbd_xfer_zlp_unaligned_buffer_accepted(void) {
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) static uint8_t xfer_buf[2 * TUP_DCD_MEM_ALIGN];
+
+  dcd_edpt_xfer_ExpectAndReturn(rhport, 0x86, xfer_buf + 1, 0, false, true);
+  TEST_ASSERT_TRUE(usbd_edpt_xfer(rhport, 0x86, xfer_buf + 1, 0, false));
 }
 
 // an idle endpoint: the same dcd sequence, and it stays claimable
@@ -884,7 +896,7 @@ void test_usbd_open_edpt_pair_short_blength(void) {
 void test_usbd_stream_write_zlp_after_full_packet(void)
 {
   uint8_t ff_buf[64];
-  uint8_t ep_buf[64];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t ep_buf[64];
   tu_edpt_stream_t stream;
   tusb_desc_endpoint_t desc_ep = {
     .bLength          = sizeof(tusb_desc_endpoint_t),
@@ -921,7 +933,7 @@ void test_usbd_stream_write_zlp_after_full_packet(void)
 // packet overruns.
 void test_usbd_stream_read_xfer_non_power_of_2_mps(void) {
   uint8_t ff_buf[100];
-  uint8_t ep_buf[96];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t ep_buf[96];
   tu_edpt_stream_t stream;
   tusb_desc_endpoint_t desc_ep = {
     .bLength          = sizeof(tusb_desc_endpoint_t),
@@ -943,7 +955,7 @@ void test_usbd_stream_read_xfer_non_power_of_2_mps(void) {
 // A transfer of whole 48-byte packets ends on a full packet, so the host needs a ZLP after it
 void test_usbd_stream_write_zlp_non_power_of_2_mps(void) {
   uint8_t ff_buf[128];
-  uint8_t ep_buf[96];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t ep_buf[96];
   tu_edpt_stream_t stream;
   tusb_desc_endpoint_t desc_ep = {
     .bLength          = sizeof(tusb_desc_endpoint_t),
@@ -971,7 +983,7 @@ void test_usbd_stream_write_zlp_non_power_of_2_mps(void) {
 // ep_buf must not be lost: the next write submits it again, ahead of the newly queued byte.
 void test_usbd_stream_write_refused_xfer_keeps_data(void) {
   uint8_t ff_buf[128];
-  uint8_t ep_buf[64];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t ep_buf[64];
   uint8_t src[64];
   tu_edpt_stream_t stream;
   tusb_desc_endpoint_t desc_ep = {
@@ -1011,7 +1023,7 @@ void test_usbd_stream_write_refused_xfer_keeps_data(void) {
 // A short refused packet is topped up from the FIFO when it is resent, keeping the byte order
 void test_usbd_stream_write_xfer_refused_short_packet_topped_up(void) {
   uint8_t ff_buf[128];
-  uint8_t ep_buf[64];
+  TU_ATTR_ALIGNED(TUP_DCD_MEM_ALIGN) uint8_t ep_buf[64];
   tu_edpt_stream_t stream;
   tusb_desc_endpoint_t desc_ep = {
     .bLength          = sizeof(tusb_desc_endpoint_t),

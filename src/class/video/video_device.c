@@ -103,8 +103,10 @@ typedef struct TU_ATTR_PACKED {
   uint8_t  error_code;/* error code */
   uint8_t  state;    /* 0:probing 1:committed 2:streaming */
   bool     frame_abort_pending;                              /* Drain a queued bulk payload before releasing its frame. */
+  bool     commit_accepted;                                  /* commit_payload holds a COMMIT the application accepted */
 
-  video_probe_and_commit_control_t probe_commit_payload; /* Probe and Commit control */
+  video_probe_and_commit_control_t probe_payload;  /* Probe control: the settings being negotiated */
+  video_probe_and_commit_control_t commit_payload; /* Commit control: the settings the application last accepted */
 } videod_streaming_interface_t;
 
 typedef struct {
@@ -129,9 +131,9 @@ static videod_interface_t _videod_itf[CFG_TUD_VIDEO];
 static videod_streaming_interface_t _videod_streaming_itf[CFG_TUD_VIDEO_STREAMING];
 CFG_TUD_MEM_SECTION static videod_streaming_epbuf_t _videod_streaming_epbuf[CFG_TUD_VIDEO_STREAMING];
 
-/* Receives the data of a COMMIT SET_CUR, which is stored only once tud_video_commit_cb() accepts
- * it, so a rejected COMMIT keeps the committed values. Control transfers are serialized, so one
- * buffer serves every stream. */
+/* Receives the data of a COMMIT SET_CUR, which is stored in commit_payload only once
+ * tud_video_commit_cb() accepts it, so a rejected COMMIT keeps the committed values even after a
+ * PROBE of the rejected ones. Control transfers are serialized, so one buffer serves every stream. */
 static video_probe_and_commit_control_t _videod_commit_param;
 
 /* Serializes frame ownership between tud_video_n_frame_xfer() in an application task and the
@@ -882,9 +884,15 @@ static bool _init_vs_configuration(videod_streaming_interface_t *stm) {
   /* initialize streaming settings */
   stm->state = VS_STATE_PROBING;
   stm->max_payload_transfer_size = 0;
-  video_probe_and_commit_control_t *param = &stm->probe_commit_payload;
+  video_probe_and_commit_control_t *param = &stm->probe_payload;
   tu_memclr(param, sizeof(*param));
-  return _update_streaming_parameters(stm, param);
+  TU_VERIFY(_update_streaming_parameters(stm, param));
+  /* Until the application accepts a COMMIT, COMMIT reports the defaults, as PROBE does. An accepted one is kept when
+   * the host selects alternate setting 0 again, e.g. to stop an isochronous stream. */
+  if (!stm->commit_accepted) {
+    stm->commit_payload = *param;
+  }
+  return true;
 }
 
 /** Set the alternate setting to own video streaming interface.
@@ -982,6 +990,14 @@ static uint_fast16_t _prepare_in_payload(videod_streaming_interface_t *stm, uint
     hdr->EndOfFrame = 1;
   }
   return hdr_len + data_len;
+}
+
+/* UVC 1.5 4.1: a GET request (bRequest bit 7 set) is device-to-host, a SET request host-to-device. The data stage is
+ * armed from the SETUP direction, so a mismatch runs it the wrong way: an OUT GET_CUR would write host data into the
+ * reply buffer, e.g. commit_payload. */
+static bool _class_request_dir_valid(tusb_control_request_t const *request) {
+  bool const get = (request->bRequest & VIDEO_REQUEST_GET_MASK) != 0;
+  return get == (TUSB_DIR_IN == request->bmRequestType_bit.direction);
 }
 
 /** Handle a standard request to the video control interface. */
@@ -1095,6 +1111,7 @@ static int handle_video_ctl_req(uint8_t rhport, uint8_t stage,
       return handle_video_ctl_std_req(rhport, stage, request, ctl_idx);
 
     case TUSB_REQ_TYPE_CLASS: {
+      TU_VERIFY(_class_request_dir_valid(request), VIDEO_ERROR_INVALID_REQUEST);
       uint_fast8_t entity_id = TU_U16_HIGH(request->wIndex);
       if (0 == entity_id) {
         return handle_video_ctl_cs_req(rhport, stage, request, ctl_idx);
@@ -1207,10 +1224,10 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
       switch (request->bRequest) {
         case VIDEO_REQUEST_SET_CUR:
           if (stage == CONTROL_STAGE_SETUP) {
-            TU_VERIFY(tud_control_xfer(rhport, request, &stm->probe_commit_payload, sizeof(video_probe_and_commit_control_t)),
+            TU_VERIFY(tud_control_xfer(rhport, request, &stm->probe_payload, sizeof(video_probe_and_commit_control_t)),
                       VIDEO_ERROR_UNKNOWN);
           } else if (stage == CONTROL_STAGE_DATA) {
-            TU_VERIFY(_update_streaming_parameters(stm, &stm->probe_commit_payload),
+            TU_VERIFY(_update_streaming_parameters(stm, &stm->probe_payload),
                       VIDEO_ERROR_INVALID_VALUE_WITHIN_RANGE);
           } else {
             // nothing to do
@@ -1220,7 +1237,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
         case VIDEO_REQUEST_GET_CUR:
           if (stage == CONTROL_STAGE_SETUP) {
             TU_VERIFY(request->wLength != 0, VIDEO_ERROR_UNKNOWN);
-            TU_VERIFY(tud_control_xfer(rhport, request, &stm->probe_commit_payload, sizeof(video_probe_and_commit_control_t)), VIDEO_ERROR_UNKNOWN);
+            TU_VERIFY(tud_control_xfer(rhport, request, &stm->probe_payload, sizeof(video_probe_and_commit_control_t)), VIDEO_ERROR_UNKNOWN);
           }
           return VIDEO_ERROR_NONE;
 
@@ -1230,7 +1247,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
         case VIDEO_REQUEST_GET_DEF:
           if (stage == CONTROL_STAGE_SETUP) {
             TU_VERIFY(request->wLength != 0, VIDEO_ERROR_UNKNOWN);
-            video_probe_and_commit_control_t tmp = stm->probe_commit_payload;
+            video_probe_and_commit_control_t tmp = stm->probe_payload;
             TU_VERIFY(_negotiate_streaming_parameters(stm, request->bRequest, &tmp), VIDEO_ERROR_INVALID_VALUE_WITHIN_RANGE);
             TU_VERIFY(tud_control_xfer(rhport, request, &tmp, sizeof(tmp)), VIDEO_ERROR_UNKNOWN);
           }
@@ -1259,8 +1276,8 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
       switch (request->bRequest) {
         case VIDEO_REQUEST_SET_CUR:
           if (stage == CONTROL_STAGE_SETUP) {
-            /* A shorter COMMIT updates only its leading fields, as it would in place. */
-            _videod_commit_param = stm->probe_commit_payload;
+            /* A shorter COMMIT updates only its leading fields: the rest come from the probe it commits. */
+            _videod_commit_param = stm->probe_payload;
             TU_VERIFY(tud_control_xfer(rhport, request, &_videod_commit_param, sizeof(video_probe_and_commit_control_t)), VIDEO_ERROR_UNKNOWN);
           } else if (stage == CONTROL_STAGE_DATA) {
             video_probe_and_commit_control_t *param = &_videod_commit_param;
@@ -1272,7 +1289,9 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
             int ret = tud_video_commit_cb(stm->index_vc, stm->index_vs, param);
             if (VIDEO_ERROR_NONE == ret) {
               bool dropped = false;
-              stm->probe_commit_payload = *param;
+              stm->commit_payload  = *param;
+              stm->commit_accepted = true;
+              stm->probe_payload   = *param;
               (void)osal_mutex_lock(_videod_mutex, OSAL_TIMEOUT_WAIT_FOREVER);
               stm->max_payload_transfer_size = param->dwMaxPayloadTransferSize;
               stm->state = VS_STATE_COMMITTED;
@@ -1307,7 +1326,7 @@ static int handle_video_stm_cs_req(uint8_t rhport, uint8_t stage,
         case VIDEO_REQUEST_GET_CUR:
           if (stage == CONTROL_STAGE_SETUP) {
             TU_VERIFY(request->wLength != 0, VIDEO_ERROR_UNKNOWN);
-            TU_VERIFY(tud_control_xfer(rhport, request, &stm->probe_commit_payload, sizeof(video_probe_and_commit_control_t)), VIDEO_ERROR_UNKNOWN);
+            TU_VERIFY(tud_control_xfer(rhport, request, &stm->commit_payload, sizeof(video_probe_and_commit_control_t)), VIDEO_ERROR_UNKNOWN);
           }
           return VIDEO_ERROR_NONE;
 
@@ -1355,7 +1374,7 @@ static int handle_video_stm_req(uint8_t rhport, uint8_t stage,
       return handle_video_stm_std_req(rhport, stage, request, stm_idx);
 
     case TUSB_REQ_TYPE_CLASS:
-      if (0 != TU_U16_HIGH(request->wIndex)) {
+      if (0 != TU_U16_HIGH(request->wIndex) || !_class_request_dir_valid(request)) {
         return VIDEO_ERROR_INVALID_REQUEST;
       }
       return handle_video_stm_cs_req(rhport, stage, request, stm_idx);
