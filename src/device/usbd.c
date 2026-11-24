@@ -148,6 +148,11 @@ CFG_TUD_MEM_SECTION static struct {
   TUD_EPBUF_DEF(buf, CFG_TUD_ENDPOINT0_BUFSIZE);
 } _ctrl_epbuf;
 
+// A data stage chunk is armed into this buffer: a controller (e.g. dwc2) accepts a full EP0 packet whatever the chunk has
+// left, so the buffer must hold whole packets
+TU_VERIFY_STATIC(CFG_TUD_ENDPOINT0_BUFSIZE % CFG_TUD_ENDPOINT0_SIZE == 0,
+                 "CFG_TUD_ENDPOINT0_BUFSIZE must be a multiple of CFG_TUD_ENDPOINT0_SIZE");
+
 //--------------------------------------------------------------------+
 // Class Driver
 //--------------------------------------------------------------------+
@@ -1818,7 +1823,7 @@ bool usbd_edpt_xfer(uint8_t rhport, uint8_t ep_addr, uint8_t* buffer, uint16_t t
 // success message. If total_bytes is too big, the FIFO will copy only what is available
 // into the USB buffer!
 bool usbd_edpt_xfer_fifo(uint8_t rhport, uint8_t ep_addr, tu_fifo_t* ff, uint16_t total_bytes, bool is_isr) {
-  #if CFG_TUD_EDPT_DEDICATED_HWFIFO
+  #if CFG_TUD_EDPT_XFER_FIFO
   rhport = _usbd_rhport;
 
   uint8_t const epnum = tu_edpt_number(ep_addr);

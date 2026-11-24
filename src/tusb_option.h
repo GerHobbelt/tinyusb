@@ -254,8 +254,8 @@
 
 //--------------------------------------------------------------------+
 // Validation Level
-// Optional validation of data received from the USB peer, traded against code size. Coverage is parser-specific
-// and expanded incrementally. CFG_TUSB_VALIDATION_LEVEL sets the default for both device and host; use the
+// Optional validation of data received from the USB peer, and of class buffers against the endpoint sizes they
+// serve, traded against code size. Coverage is parser-specific and expanded incrementally. CFG_TUSB_VALIDATION_LEVEL sets the default for both device and host; use the
 // CFG_TUD_VALIDATION_LEVEL / CFG_TUH_VALIDATION_LEVEL overrides when the roles need different policies.
 //--------------------------------------------------------------------+
 #define TUSB_VALIDATION_NONE   0 ///< trusted peers, minimal code size
@@ -803,6 +803,14 @@
 
 #ifndef CFG_TUD_EDPT_DEDICATED_HWFIFO
   #define CFG_TUD_EDPT_DEDICATED_HWFIFO 0
+#endif
+
+// usbd_edpt_xfer_fifo(): the DCD moves packets between its hardware FIFO and a tu_fifo. On by default when
+// a built-in class transfers that way; set to 1 for an application class driver calling it.
+#ifndef CFG_TUD_EDPT_XFER_FIFO
+  #define CFG_TUD_EDPT_XFER_FIFO \
+    (CFG_TUD_EDPT_DEDICATED_HWFIFO && (CFG_TUD_CDC || CFG_TUD_AUDIO || CFG_TUD_MIDI || CFG_TUD_MIDI2 || \
+                                       CFG_TUD_PRINTER || CFG_TUD_VENDOR))
 #endif
 
 //--------------------------------------------------------------------
